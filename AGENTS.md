@@ -7,6 +7,7 @@ them. The final message states the working state, one line of proof, and stops.
 
 ## Rules
 
+- Verify: `./bin/build` then `./bin/test`; both must exit 0.
 - **A test that passes for the wrong reason is a defect.** Before trusting a green run,
   confirm the assertion can fail: break the behaviour it covers, watch it fail, restore.
   A guard that inspects nothing (no items, no rows, no files) is not a guard — assert a
