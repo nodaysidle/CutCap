@@ -57,6 +57,8 @@ struct TimelineClip {
     double speed = 1.0;
     double volume = 1.0;
     bool muted = false;
+    double fadeInSec = 0.0;
+    double fadeOutSec = 0.0;
 
     // Visual effects
     double brightness = 0.0; // -0.5 .. 0.5
@@ -85,6 +87,13 @@ struct TimelineClip {
     QList<Keyframe> keyframes;
 
     double timelineEndSec() const { return timelineStartSec + durationSec; }
+    TimelineClip splitOff(double atSec, const QString &newId);
+    bool joins(const TimelineClip &next) const;
+    double transitionLimit(const TimelineClip *previous) const;
+    double transitionLength(const TimelineClip *previous) const;
+    double tailAvailable() const;
+    double fadeLength(double requested) const;
+    static bool validTransition(const QString &kind);
     Keyframe evaluateAt(double localTimeSec) const;
 
     QJsonObject toJson() const;
@@ -143,5 +152,6 @@ struct Project {
     int findClipIndex(const QString &id) const;
     int findTextIndex(const QString &id) const;
     int findAssetIndex(const QString &id) const;
+    const TimelineClip *previousVisual(const TimelineClip &clip) const;
     double nextTrackEndSec(int track) const;
 };

@@ -1,5 +1,6 @@
 import QtQuick
 import CutCap
+import "Transitions.js" as Transitions
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
@@ -16,7 +17,48 @@ Rectangle {
     // delegates below are updated in place instead of being rebuilt on every timelineChanged.
     readonly property var clipModel: Backend.clipModel
     readonly property var lanes: Backend.lanesList
-    readonly property real timelineWidth: Math.max(timelineFlick.width, (Backend.totalDuration + 10) * pxPerSec)
+    readonly property var joins: Backend.transitionPoints
+    readonly property var joinSpacing: {
+        const byClip = Object.create(null)
+        for (const join of joins)
+            byClip[join.secondId] = join.spacingSec
+        return byClip
+    }
+    function showJunction(id) {
+        return (joinSpacing[id] || 0) * pxPerSec >= Design.hCompact + Design.s2
+    }
+    readonly property real timelineWidth: Math.max(timelineFlick.width, (Math.max(10, Backend.totalDuration) + 10) * pxPerSec)
+    readonly property int tickSeconds: {
+        const choices = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200]
+        return choices.find(seconds => seconds * pxPerSec >= 68) || 7200
+    }
+
+    function fitTimeline() {
+        if (Backend.totalDuration <= 0)
+            return
+        Backend.zoomPxPerSec = (timelineFlick.width - Design.s7) / Backend.totalDuration
+        timelineFlick.contentX = 0
+    }
+
+    function zoom(factor) {
+        const head = Backend.playheadSec * pxPerSec - timelineFlick.contentX
+        const pivot = head >= 0 && head <= timelineFlick.width ? head : timelineFlick.width / 2
+        const time = (timelineFlick.contentX + pivot) / pxPerSec
+        Backend.zoomPxPerSec *= factor
+        timelineFlick.contentX = Math.max(0, Math.min(timelineWidth - timelineFlick.width, time * pxPerSec - pivot))
+    }
+
+    Connections {
+        target: Backend
+        function onPlayheadChanged() {
+            if (!Backend.playing || timelineFlick.moving)
+                return
+            const head = Backend.playheadSec * root.pxPerSec
+            if (head < timelineFlick.contentX || head >= timelineFlick.contentX + timelineFlick.width)
+                timelineFlick.contentX = Math.max(0, Math.min(root.timelineWidth - timelineFlick.width,
+                                                             head - timelineFlick.width * 0.1))
+        }
+    }
 
     // Every live clip delegate, keyed by clip id. Captured once per drag so a group move can
     // translate the whole selection while the grabbed clip owns the pointer.
@@ -68,9 +110,10 @@ Rectangle {
         // Timeline Toolbar
         RowLayout {
             Layout.fillWidth: true
-            spacing: Design.s2
+            spacing: root.width >= 900 ? Design.s4 : Design.s2
 
             Text {
+                visible: root.width >= 720
                 text: "TIMELINE"
                 color: Design.textPrimary
                 font.family: Design.fontMono
@@ -79,6 +122,7 @@ Rectangle {
                 font.letterSpacing: 0.8
             }
             Text {
+                visible: root.width >= 620
                 text: Backend.formatTimecode(Backend.totalDuration)
                 color: Design.textSecondary
                 font.family: Design.fontMono
@@ -89,17 +133,21 @@ Rectangle {
 
             ActionButton {
                 text: "Split (S)"
-                horizontalPadding: Design.s2
+                horizontalPadding: root.width >= 900 ? Design.s4 : Design.s2
                 onClicked: Backend.splitAtPlayhead()
             }
             ActionButton {
                 text: "Delete"
-                horizontalPadding: Design.s2
+                enabled: Backend.selectedClipCount > 0 || Backend.selectedTextId.length > 0
+                horizontalPadding: root.width >= 900 ? Design.s4 : Design.s2
                 onClicked: Backend.deleteSelected(false)
             }
             ActionButton {
+                visible: root.width >= 480
                 text: "Ripple Del"
-                horizontalPadding: Design.s2
+                enabled: Backend.selectedClipCount > 0
+                toolTipText: "Delete and close the gap on this lane (Shift+Delete)"
+                horizontalPadding: root.width >= 900 ? Design.s4 : Design.s2
                 onClicked: Backend.deleteSelected(true)
             }
 
@@ -107,17 +155,17 @@ Rectangle {
 
             ActionButton {
                 text: "+ Text"
-                horizontalPadding: Design.s2
+                horizontalPadding: root.width >= 900 ? Design.s4 : Design.s2
                 onClicked: Backend.addTextAtPlayhead("Title", false)
             }
             ActionButton {
                 text: "+ Caption"
-                horizontalPadding: Design.s2
+                horizontalPadding: root.width >= 900 ? Design.s4 : Design.s2
                 onClicked: Backend.addTextAtPlayhead("Caption", true)
             }
 
             Text {
-                visible: Backend.selectedClipCount > 1
+                visible: root.width >= 850 && Backend.selectedClipCount > 1
                 text: Backend.selectedClipCount + " clips selected"
                 color: Design.textSecondary
                 font.pixelSize: Design.tCaption
@@ -125,7 +173,17 @@ Rectangle {
 
             Item { Layout.fillWidth: true }
 
+            ActionButton {
+                objectName: "fitTimeline"
+                text: "Fit"
+                enabled: Backend.totalDuration > 0
+                flat: true
+                horizontalPadding: Design.s3
+                toolTipText: "Fit the whole edit to the timeline (Shift+Z)"
+                onClicked: root.fitTimeline()
+            }
             Text {
+                visible: root.width >= 720
                 text: "Zoom"
                 color: Design.textSecondary
                 font.family: Design.fontMono
@@ -136,14 +194,14 @@ Rectangle {
                 flat: true
                 fontPixelSize: Design.tTitle
                 implicitWidth: Design.hCompact
-                onClicked: Backend.zoomPxPerSec = Backend.zoomPxPerSec * 0.8
+                onClicked: root.zoom(0.8)
             }
             ActionButton {
                 text: "+"
                 flat: true
                 fontPixelSize: Design.tTitle
                 implicitWidth: Design.hCompact
-                onClicked: Backend.zoomPxPerSec = Backend.zoomPxPerSec * 1.25
+                onClicked: root.zoom(1.25)
             }
         }
 
@@ -225,9 +283,10 @@ Rectangle {
                             }
                             Text {
                                 width: parent.width
-                                text: delegateRoot5.modelData.track < 0 ? "text"
-                                      : (delegateRoot5.modelData.track === 2 ? (laneState.muted ? "muted" : "audio")
-                                                               : (laneState.locked ? "locked" : (laneState.muted ? "muted" : "video")))
+                                text: laneState.locked ? "locked" : laneState.muted ? "muted" : laneState.solo ? "solo"
+                                      : delegateRoot5.modelData.track < 0 ? "Captions"
+                                      : delegateRoot5.modelData.track === 2 ? "Music / VO"
+                                      : delegateRoot5.modelData.track === 1 ? "Layer" : "Main"
                                 elide: Text.ElideRight
                                 color: Design.textSecondary
                                 font.family: Design.fontMono
@@ -280,7 +339,7 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: root.timelineWidth
-                contentHeight: 24 + 4 * (root.trackHeight + 2) + (root.timelineWidth > width ? 10 : 0)
+                contentHeight: tracksColumn.height + (root.timelineWidth > width ? timelineHScroll.height : 0)
                 clip: true
 
                 ScrollBar.horizontal: ScrollBar {
@@ -345,7 +404,7 @@ Rectangle {
                     z: -1
                     width: root.timelineWidth
                     height: timelineFlick.contentHeight
-                    readonly property real step: 2 * root.pxPerSec
+                    readonly property real step: root.tickSeconds * root.pxPerSec
                     readonly property int firstTick: Math.max(0, Math.floor(timelineFlick.contentX / step))
                     readonly property int tickCount: Math.min(
                         Math.ceil(root.timelineWidth / step) - firstTick,
@@ -379,7 +438,7 @@ Rectangle {
                         color: Design.surfaceSunken
                         border.color: Design.borderHairline
                         border.width: 1
-                        readonly property real step: 2 * root.pxPerSec
+                        readonly property real step: root.tickSeconds * root.pxPerSec
                         readonly property int firstTick: Math.max(0, Math.floor(timelineFlick.contentX / step))
                         readonly property int tickCount: Math.min(
                             Math.ceil(root.timelineWidth / step) - firstTick,
@@ -398,7 +457,7 @@ Rectangle {
                                     // first tick needs to clear it; later ticks keep the hairline inset.
                                     x: tick === 0 ? Design.s4 + Design.s1 : Design.s3
                                     y: 4
-                                    text: Math.floor(tick * 2 / 60) + ":" + String(tick * 2 % 60).padStart(2, "0")
+                                    text: Math.floor(tick * root.tickSeconds / 60) + ":" + String(tick * root.tickSeconds % 60).padStart(2, "0")
                                     color: Design.textSecondary
                                     font.family: Design.fontMono
                                     font.pixelSize: Design.tMicro
@@ -518,10 +577,10 @@ Rectangle {
                                 id: textItem
                                 x: textItem.modelData.startSec * root.pxPerSec
                                 y: 4
-                                width: Math.max(28, textItem.modelData.durationSec * root.pxPerSec)
+                                width: Math.max(1, textItem.modelData.durationSec * root.pxPerSec)
                                 height: root.trackHeight - 8
                                 radius: Design.rSm
-                                color: Qt.darker(Design.warning, 1.8)
+                                color: Design.mix(Design.surfaceSunken, Design.warning, 0.2)
                                 border.color: Backend.selectedTextId === textItem.modelData.id ? Design.textPrimary : Design.warning
                                 border.width: Backend.selectedTextId === textItem.modelData.id ? 2 : 1
 
@@ -592,7 +651,6 @@ Rectangle {
                             }
                         }
 
-                        TransitionJunctions { laneTrack: 2 }
                     }
                 }
 
@@ -714,111 +772,104 @@ Rectangle {
         anchors.fill: parent
 
         Repeater {
-            model: Backend.transitionPoints
-            delegate: Item {
+            model: root.joins.filter(p => p.track === junctions.laneTrack)
+            delegate: Loader {
                 id: delegateRoot6
                 required property var modelData
-                visible: delegateRoot6.modelData.track === junctions.laneTrack
+                active: x + width >= timelineFlick.contentX && x <= timelineFlick.contentX + timelineFlick.width &&
+                        root.showJunction(modelData.secondId)
+                readonly property bool applied: modelData.kind !== "none"
+                function choose(kind) {
+                    const point = modelData
+                    Qt.callLater(() => {
+                        Backend.setTransitionBetween(point.firstId, point.secondId, kind, point.durationSec)
+                        Backend.selectClip(point.secondId)
+                    })
+                }
                 x: delegateRoot6.modelData.timeSec * root.pxPerSec - width / 2
                 y: 0
                 width: 20
                 height: root.trackHeight
                 z: 30
 
-                Rectangle {
-                    visible: delegateRoot6.modelData.kind !== "none"
-                    x: parent.width / 2 - width / 2
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: delegateRoot6.modelData.durationSec * root.pxPerSec
-                    height: parent.height - 8
-                    radius: Design.rXs
-                    color: Design.alpha(Design.accent, 0.22)
-                    border.width: 1
-                    border.color: Design.accent
-                }
-
-                Rectangle {
-                    id: chip
-                    objectName: "transitionChip_" + delegateRoot6.modelData.secondId
-                    // Space is play/pause everywhere, except on a control the keyboard moved focus to.
-                    property bool focusFromMouse: false
-                    onFocusChanged: if (!focus) focusFromMouse = false
-                    Keys.onShortcutOverride: (event) => {
-                        if (event.key === Qt.Key_Space && !chip.focusFromMouse)
-                            event.accepted = true
+                sourceComponent: Item {
+                    Rectangle {
+                        visible: delegateRoot6.modelData.kind !== "none"
+                        x: parent.width / 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: delegateRoot6.modelData.durationSec * root.pxPerSec
+                        height: parent.height - 8
+                        radius: Design.rXs
+                        color: Design.alpha(Design.accent, 0.22)
+                        border.width: 1
+                        border.color: Design.accent
                     }
-                    anchors.centerIn: parent
-                    width: Design.hCompact
-                    height: Design.hCompact
-                    radius: Design.rXs
-                    color: chipMouse.containsMouse ? Design.surfaceOverlay : Design.surfaceRaised
-                    border.width: activeFocus ? 2 : 1
-                    border.color: activeFocus ? Design.focusRing
-                                  : (delegateRoot6.modelData.kind !== "none" ? Design.accent : Design.borderStrong)
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.Button
-                    Accessible.name: "Edit transition before " + delegateRoot6.modelData.secondId
-                    Accessible.onPressAction: chipMenu.open()
 
-                    Text {
+                    Rectangle {
+                        id: chip
+                        objectName: "transitionChip_" + delegateRoot6.modelData.secondId
+                        // Space is play/pause everywhere, except on a control the keyboard moved focus to.
+                        property bool focusFromMouse: false
+                        onFocusChanged: if (!focus) focusFromMouse = false
+                        Keys.onShortcutOverride: (event) => {
+                            if (event.key === Qt.Key_Space && !chip.focusFromMouse)
+                                event.accepted = true
+                        }
                         anchors.centerIn: parent
-                        text: "+"
-                        color: delegateRoot6.modelData.kind !== "none" ? Design.accent : Design.textSecondary
-                        font.pixelSize: Design.tMicro
-                        font.weight: Design.wSemibold
-                    }
-                    MouseArea {
-                        id: chipMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            chip.focusFromMouse = true
-                            parent.forceActiveFocus()
-                            chipMenu.open()
+                        width: Design.hCompact
+                        height: Design.hCompact
+                        radius: Design.rXs
+                        color: chipMouse.containsMouse ? Design.surfaceOverlay : Design.surfaceRaised
+                        border.width: activeFocus ? 2 : 1
+                        border.color: activeFocus ? Design.focusRing
+                                      : (delegateRoot6.modelData.kind !== "none" ? Design.accent : Design.borderStrong)
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.Button
+                        Accessible.name: delegateRoot6.applied ? "Edit transition" : "Add transition"
+                        ToolTip.visible: chipMouse.containsMouse
+                        ToolTip.delay: 300
+                        ToolTip.text: delegateRoot6.applied
+                            ? Transitions.options[Transitions.indexOf(delegateRoot6.modelData.kind)].text
+                              + " · " + delegateRoot6.modelData.durationSec.toFixed(2) + " s"
+                            : "Add transition"
+                        Accessible.onPressAction: chipMenu.open()
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: delegateRoot6.applied ? "⇄" : "+"
+                            color: delegateRoot6.modelData.kind !== "none" ? Design.accent : Design.textSecondary
+                            font.pixelSize: Design.tMicro
+                            font.weight: Design.wSemibold
                         }
-                    }
-                    Keys.onSpacePressed: chipMenu.open()
-                    Keys.onReturnPressed: chipMenu.open()
-                    Menu {
-                        id: chipMenu
-                        objectName: "transitionMenu_" + delegateRoot6.modelData.secondId
-                        // The model rebuilds when the transition changes, so commit after the menu closes.
-                        MenuItem {
-                            objectName: "transitionOption_none"
-                            text: "No transition"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "none"))
+                        MouseArea {
+                            id: chipMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                chip.focusFromMouse = true
+                                parent.forceActiveFocus()
+                                chipMenu.open()
+                            }
                         }
-                        MenuSeparator {}
-                        MenuItem {
-                            objectName: "transitionOption_fade"
-                            text: "Fade"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "fade"))
-                        }
-                        MenuItem {
-                            objectName: "transitionOption_dissolve"
-                            text: "Dissolve"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "dissolve"))
-                        }
-                        MenuItem {
-                            objectName: "transitionOption_wipeleft"
-                            text: "Wipe left"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "wipeleft"))
-                        }
-                        MenuItem {
-                            objectName: "transitionOption_wiperight"
-                            text: "Wipe right"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "wiperight"))
-                        }
-                        MenuItem {
-                            objectName: "transitionOption_slideleft"
-                            text: "Slide left"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "slideleft"))
-                        }
-                        MenuItem {
-                            objectName: "transitionOption_slideright"
-                            text: "Slide right"
-                            onTriggered: Qt.callLater(() => Backend.setTransitionBetween(delegateRoot6.modelData.firstId, delegateRoot6.modelData.secondId, "slideright"))
+                        Keys.onSpacePressed: chipMenu.open()
+                        Keys.onReturnPressed: chipMenu.open()
+                        Menu {
+                            id: chipMenu
+                            objectName: "transitionMenu_" + delegateRoot6.modelData.secondId
+                            Instantiator {
+                                model: Transitions.options
+                                delegate: MenuItem {
+                                    required property var modelData
+                                    objectName: "transitionOption_" + modelData.value
+                                    text: modelData.text
+                                    checkable: true
+                                    checked: delegateRoot6.modelData.kind === modelData.value
+                                    onTriggered: delegateRoot6.choose(modelData.value)
+                                }
+                                onObjectAdded: (index, item) => chipMenu.insertItem(index, item)
+                                onObjectRemoved: (index, item) => chipMenu.removeItem(item)
+                            }
                         }
                     }
                 }
@@ -842,7 +893,7 @@ Rectangle {
 
         onEntered: (drag) => {
             const src = drag.source
-            zone.acceptsSource = !!src && src.assetId !== undefined
+            zone.acceptsSource = !(root.lanes[zone.track] || {}).locked && !!src && src.assetId !== undefined
                                  && ((zone.track === 2) === (src.assetKind === "audio"))
             drag.accepted = zone.acceptsSource
             zone.ghostX = drag.x
@@ -866,7 +917,7 @@ Rectangle {
             visible: zone.hovering
             x: Math.max(0, zone.ghostX)
             y: 3
-            width: Math.max(24, (zone.drag.source ? zone.drag.source.assetDuration : 0) * root.pxPerSec)
+            width: Math.max(1, (zone.drag.source ? zone.drag.source.assetDuration : 0) * root.pxPerSec)
             height: root.trackHeight - 6
             radius: Design.rSm
             color: Design.alpha(zone.laneColor, 0.28)
@@ -912,15 +963,15 @@ Rectangle {
             // so a dropped binding would stick forever — re-arm it after the gesture commits.
             function rebindGeometry() {
                 x = Qt.binding(() => clipData.timelineStartSec * root.pxPerSec + dragDx)
-                width = Qt.binding(() => Math.max(24, clipData.durationSec * root.pxPerSec) + dragDw)
+                width = Qt.binding(() => Math.max(1, clipData.durationSec * root.pxPerSec) + dragDw)
             }
 
             x: clipData.timelineStartSec * root.pxPerSec + dragDx
             y: 3
-            width: Math.max(24, clipData.durationSec * root.pxPerSec) + dragDw
+            width: Math.max(1, clipData.durationSec * root.pxPerSec) + dragDw
             height: root.trackHeight - 6
             radius: Design.rXs
-            color: Qt.darker(laneColor, 2.6)
+            color: Design.mix(Design.surfaceSunken, laneColor, 0.21)
             clip: true
 
             // Video/image: frames from the filmstrip at the source time under each tile.
@@ -1009,9 +1060,9 @@ Rectangle {
 
             // Name chip on a scrim so it reads over any frame.
             Rectangle {
-                x: 4
+                x: root.showJunction(clipBox.clipId) ? Design.s6 : Design.s2
                 y: 3
-                width: Math.min(nameLabel.implicitWidth + 10, clipBox.width - 8)
+                width: Math.max(0, Math.min(nameLabel.implicitWidth + 10, clipBox.width - x - Design.s4))
                 height: nameLabel.implicitHeight + 4
                 radius: Design.rSm
                 color: Design.alpha(Design.surfaceSunken, 0.72)
@@ -1060,7 +1111,7 @@ Rectangle {
 
             // Left Trim Handle
             Rectangle {
-                width: 7
+                width: clipBox.width >= 20 ? 7 : 0
                 height: parent.height
                 anchors.left: parent.left
                 color: leftTrimMouse.containsMouse ? Design.accent : "transparent"
@@ -1084,15 +1135,17 @@ Rectangle {
                     onPositionChanged: (mouse) => {
                         if (!pressed) return
                         const dx = mapToGlobal(mouse.x, 0).x - startGlobalX
-                        const maxDx = origW - 24
-                        const clampedDx = Math.max(-origX, Math.min(maxDx, dx))
+                        const maxDx = origW - 0.2 * root.pxPerSec
+                        const minDx = clipData.kind === "image" ? -origX :
+                                      Math.max(-origX, -clipData.sourceInSec / clipData.speed * root.pxPerSec)
+                        const clampedDx = Math.max(minDx, Math.min(maxDx, dx))
                         clipBox.dragDx = clampedDx
                         clipBox.dragDw = -clampedDx
                     }
                     onReleased: {
                         const newStart = Math.max(0, clipData.timelineStartSec + clipBox.dragDx / root.pxPerSec)
                         const deltaSec = newStart - clipData.timelineStartSec
-                        const baseW = Math.max(24, clipData.durationSec * root.pxPerSec)
+                        const baseW = Math.max(1, clipData.durationSec * root.pxPerSec)
                         const newDur = Math.max(0.2, (baseW + clipBox.dragDw) / root.pxPerSec)
                         const newSourceIn = Math.max(0, clipData.sourceInSec + deltaSec * clipData.speed)
                         Backend.trimClip(clipData.id, newStart, newDur, newSourceIn)
@@ -1134,8 +1187,8 @@ Rectangle {
 
             MouseArea {
                 anchors.fill: parent
-                anchors.leftMargin: 7
-                anchors.rightMargin: 7
+                anchors.leftMargin: clipBox.width >= 20 ? 7 : 0
+                anchors.rightMargin: anchors.leftMargin
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 preventStealing: true
                 drag.target: clipBox
@@ -1216,7 +1269,7 @@ Rectangle {
 
             // Right Trim Handle
             Rectangle {
-                width: 7
+                width: clipBox.width >= 20 ? 7 : 0
                 height: parent.height
                 anchors.right: parent.right
                 color: rightTrimMouse.containsMouse ? Design.accent : "transparent"
@@ -1238,11 +1291,13 @@ Rectangle {
                     onPositionChanged: (mouse) => {
                         if (!pressed) return
                         const dx = mapToGlobal(mouse.x, 0).x - startX
-                        const baseW = Math.max(24, origDur * root.pxPerSec)
-                        clipBox.dragDw = Math.max(24 - baseW, dx)
+                        const baseW = Math.max(1, origDur * root.pxPerSec)
+                        const maxDx = clipData.kind === "image" ? dx :
+                                      ((clipData.sourceDurationSec - clipData.sourceInSec) / clipData.speed - origDur) * root.pxPerSec
+                        clipBox.dragDw = Math.max(0.2 * root.pxPerSec - baseW, Math.min(dx, maxDx))
                     }
                     onReleased: {
-                        const baseW = Math.max(24, clipData.durationSec * root.pxPerSec)
+                        const baseW = Math.max(1, clipData.durationSec * root.pxPerSec)
                         const newDur = Math.max(0.2, (baseW + clipBox.dragDw) / root.pxPerSec)
                         Backend.trimClip(clipData.id, clipData.timelineStartSec, newDur, clipData.sourceInSec)
                         clipBox.dragDw = 0

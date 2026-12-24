@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QProcess>
 #include <QStringList>
+#include <QTemporaryFile>
+#include <memory>
 
 struct Capabilities {
     bool ffmpeg = false;
@@ -49,6 +51,9 @@ public:
     static constexpr int kFilmstripTileWidth = 128;
     static constexpr int kFilmstripTileHeight = 72;
 
+    // Encode beside the destination, then atomically replace it only on success.
+    static std::unique_ptr<QTemporaryFile> stageExport(const Project &project, const QString &path, QString *error);
+    static bool commitExport(QTemporaryFile &stage, const QString &path, QString *error);
     static QString generateAssSubtitles(const Project &project, const QString &assPath, int width, int height);
     static QStringList buildExportArgs(const Project &project, const QString &outputPath,
                                        const ExportOptions &opts, const QString &assPath = {});

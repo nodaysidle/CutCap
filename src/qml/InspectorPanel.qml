@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import CutCap
+import "Transitions.js" as Transitions
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
@@ -18,6 +19,8 @@ Rectangle {
     readonly property var selText: Backend.selectedText
     readonly property bool hasClip: Backend.selectedClipId.length > 0 && root.selClip.id !== undefined
     readonly property bool hasText: Backend.selectedTextId.length > 0 && root.selText.id !== undefined
+    readonly property bool visual: hasClip && selClip.kind !== "audio" && selClip.track !== 2
+    readonly property bool photo: visual && selClip.kind === "image"
     readonly property var selXf: Backend.selectedClipTransform
 
     // Section label: small, secondary, sentence case, above a hairline rule. No shouting.
@@ -57,7 +60,8 @@ Rectangle {
                 color: Design.textPrimary
                 font.family: Design.fontMono
                 font.pixelSize: Design.tCaption
-                text: Number(row.value).toFixed(row.decimals)
+                Accessible.name: row.label
+                text: Number(row.value).toLocaleString(Qt.locale(), "f", row.decimals)
                 selectByMouse: true
                 leftPadding: Design.s2
                 rightPadding: Design.s2
@@ -72,12 +76,16 @@ Rectangle {
                     border.color: entry.activeFocus ? Design.focusRing : Design.borderHairline
                 }
                 validator: DoubleValidator { bottom: row.from; top: row.to; decimals: 4 }
-                onEditingFinished: row.edited(Math.max(row.from, Math.min(row.to, Number.fromLocaleString(text))))
+                onEditingFinished: {
+                    if (acceptableInput)
+                        row.edited(Math.max(row.from, Math.min(row.to, Number.fromLocaleString(text))))
+                    text = Number(row.value).toLocaleString(Qt.locale(), "f", row.decimals)
+                }
                 Connections {
                     target: row
                     function onValueChanged() {
                         if (!entry.activeFocus)
-                            entry.text = Number(row.value).toFixed(row.decimals)
+                            entry.text = Number(row.value).toLocaleString(Qt.locale(), "f", row.decimals)
                     }
                 }
             }
@@ -217,7 +225,7 @@ Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: Design.hSmall
                 radius: Design.rXs
-                color: headerMouse.containsMouse ? Design.mix(Design.surfacePanel, Design.textPrimary, 0.04) : "transparent"
+                color: headerMouse.containsMouse ? Design.surfaceRaised : Design.mix(Design.surfacePanel, Design.textPrimary, 0.035)
                 border.width: activeFocus ? 1 : 0
                 border.color: Design.focusRing
                 activeFocusOnTab: true
@@ -359,7 +367,7 @@ Rectangle {
                 spacing: Design.s3
                 Text {
                     width: parent.width
-                    text: "Nothing selected"
+                    text: "Clip controls"
                     color: Design.textPrimary
                     font.pixelSize: Design.tTitle
                     font.weight: Design.wSemibold
@@ -367,7 +375,7 @@ Rectangle {
                 }
                 Text {
                     width: parent.width
-                    text: "Select a clip or text overlay on the timeline to edit effects, audio, and keyframes."
+                    text: "Select a timeline clip to adjust it. Click + between two shots to add a transition."
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                     color: Design.textSecondary
@@ -498,7 +506,7 @@ Rectangle {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        visible: root.hasClip && root.selClip.kind !== "audio" && root.selClip.track !== 2
+                        visible: root.visual
                         Text { text: "Track"; color: Design.textSecondary; font.pixelSize: Design.tCaption }
                         Item { Layout.fillWidth: true }
                         ActionButton {
@@ -508,34 +516,70 @@ Rectangle {
                         }
                     }
 
+                    ActionButton {
+                        objectName: "trimToPicture"
+                        Layout.fillWidth: true
+                        visible: root.hasClip && root.selClip.trimToPictureSec !== undefined
+                        text: "Trim audio to picture"
+                        toolTipText: "End this audio clip at the last frame on V1 or V2"
+                        onClicked: Backend.trimClip(root.selClip.id, root.selClip.timelineStartSec,
+                                                   root.selClip.trimToPictureSec, root.selClip.sourceInSec)
+                    }
+
                     ValueRow {
+                        objectName: "photoDuration"
+                        visible: root.photo
+                        label: "Photo duration (s)"
+                        value: root.photo ? root.selClip.durationSec : 5
+                        from: 0.2; to: 60; step: 0.1; defaultValue: 5; decimals: 1
+                        onEdited: (v) => Backend.updateClipProperty(root.selClip.id, "photoDuration", v)
+                    }
+                    Text {
+                        visible: root.photo
+                        text: "Changing duration shifts later clips on this track."
+                        font.pixelSize: Design.tCaption
+                        color: Design.textSecondary
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                    }
+                    ValueRow {
+                        visible: !root.photo
                         label: "Speed ×"
                         value: root.hasClip ? root.selClip.speed : 1.0
                         from: 0.25; to: 4.0; step: 0.05; defaultValue: 1.0; decimals: 2
                         onEdited: (v) => Backend.updateClipProperty(root.selClip.id, "speed", v)
                     }
 
-                    Text { text: "Transition In"; color: Design.textSecondary; font.pixelSize: Design.tCaption }
+                    SectionLabel {
+                        visible: root.visual
+                        text: root.selClip.hasJoin ? "Transition from previous clip" : "Entrance"
+                    }
                     CompactComboBox {
+                        id: transitionPicker
+                        objectName: "transitionPicker"
+                        visible: root.visual
                         Layout.fillWidth: true
                         textRole: "text"
                         valueRole: "value"
-                        model: [
-                            { text: "None", value: "none" },
-                            { text: "Fade", value: "fade" },
-                            { text: "Dissolve", value: "dissolve" },
-                            { text: "Wipe left", value: "wipeleft" },
-                            { text: "Wipe right", value: "wiperight" },
-                            { text: "Slide left", value: "slideleft" },
-                            { text: "Slide right", value: "slideright" }
-                        ]
-                        currentIndex: root.hasClip ? Math.max(0, indexOfValue(root.selClip.transitionIn)) : 0
+                        model: root.selClip.hasJoin ? Transitions.options : Transitions.options.slice(0, 2)
+                        currentIndex: root.visual && !root.selClip.hasJoin && root.selClip.transitionIn !== "none"
+                                      ? 1 : Transitions.indexOf(root.selClip.transitionIn)
                         onActivated: Backend.updateClipProperty(root.selClip.id, "transitionIn", currentValue)
+                    }
+                    ValueRow {
+                        objectName: "transitionDuration"
+                        visible: root.visual && root.selClip.transitionIn !== "none"
+                        label: "Transition (s)"
+                        value: root.visual ? root.selClip.transitionDurationSec : 0.5
+                        from: 0.1; to: root.visual ? root.selClip.transitionLimit : 3
+                        step: 0.05; defaultValue: Math.min(0.5, to); decimals: 2
+                        onEdited: (v) => Backend.updateClipProperty(root.selClip.id, "transitionDurationSec", v)
                     }
                 }
 
                 CollapsibleSection {
                     objectName: "sectionLook"
+                    visible: root.visual
                     title: "Color & Effects"
                     expanded: true
                     headerActions: ActionButton {
@@ -602,6 +646,7 @@ Rectangle {
 
                 CollapsibleSection {
                     objectName: "sectionTransform"
+                    visible: root.visual
                     title: "Transform & Keyframes"
                     expanded: true
                     headerActions: ActionButton {
@@ -674,6 +719,7 @@ Rectangle {
 
                 CollapsibleSection {
                     objectName: "sectionAudio"
+                    visible: root.hasClip && root.selClip.hasAudio === true
                     title: "Audio & Cleanup"
                     expanded: root.hasClip && root.selClip.kind === "audio"
 
@@ -691,7 +737,23 @@ Rectangle {
                         onToggled: Backend.updateClipProperty(root.selClip.id, "muted", checked)
                     }
 
-                    SectionLabel { text: "Offline Audio Cleanup (FFmpeg DSP)" }
+                    ValueRow {
+                        objectName: "audioFadeIn"
+                        label: "Fade in (s)"
+                        value: root.hasClip ? root.selClip.fadeInSec : 0
+                        to: root.hasClip ? Math.min(10, root.selClip.durationSec / 2) : 10
+                        step: 0.05
+                        onEdited: (v) => Backend.updateClipProperty(root.selClip.id, "fadeInSec", v)
+                    }
+                    ValueRow {
+                        objectName: "audioFadeOut"
+                        label: "Fade out (s)"
+                        value: root.hasClip ? root.selClip.fadeOutSec : 0
+                        to: root.hasClip ? Math.min(10, root.selClip.durationSec / 2) : 10
+                        step: 0.05
+                        onEdited: (v) => Backend.updateClipProperty(root.selClip.id, "fadeOutSec", v)
+                    }
+                    SectionLabel { text: "Audio cleanup on export" }
 
                     CheckBox {
                         text: "Denoise (afftdn)"
@@ -721,6 +783,7 @@ Rectangle {
 
                 CollapsibleSection {
                     objectName: "sectionBackground"
+                    visible: root.visual
                     title: "Background & AI"
                     expanded: false
 
@@ -837,7 +900,7 @@ Rectangle {
                         ActionButton {
                             text: "Auto captions"
                             Layout.fillWidth: true
-                            enabled: Backend.capabilities.whisper !== "" && !Backend.busy
+                            enabled: root.selClip.hasAudio === true && Backend.capabilities.whisper !== "" && !Backend.busy
                             toolTipText: Backend.capabilities.whisper !== ""
                                          ? "Transcribe this clip offline with " + Backend.capabilities.whisper
                                          : "Install whisper.cpp or faster-whisper for offline captions"

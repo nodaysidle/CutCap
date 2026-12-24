@@ -10,6 +10,8 @@ Rectangle {
     id: root
 
     signal importRequested()
+    readonly property var assets: Backend.assetsList
+    onAssetsChanged: if (!assets.length) search.clear()
     color: Design.surfacePanel
     clip: true
 
@@ -54,50 +56,77 @@ Rectangle {
             Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Design.borderHairline }
         }
 
+        RowLayout {
+            visible: root.assets.length > 0
+            Layout.fillWidth: true
+            Layout.margins: Design.s4
+            spacing: Design.s2
+            TextField {
+                id: search
+                objectName: "mediaSearch"
+                Accessible.name: "Search media"
+                Layout.fillWidth: true
+                implicitHeight: Design.hStd
+                font.pixelSize: Design.tBody
+                color: Design.textPrimary
+                placeholderText: "Find by name or type"
+                placeholderTextColor: Design.textSecondary
+                topPadding: 0
+                bottomPadding: 0
+                leftPadding: Design.s4
+                topInset: 0
+                bottomInset: 0
+                selectByMouse: true
+                Keys.onEscapePressed: { clear(); root.forceActiveFocus() }
+                background: Rectangle {
+                    color: Design.surfaceSunken
+                    radius: Design.rSm
+                    border.color: search.activeFocus ? Design.focusRing : Design.borderHairline
+                }
+            }
+            ActionButton {
+                text: "×"
+                flat: true
+                horizontalPadding: Design.s2
+                visible: search.text.length > 0
+                Accessible.name: "Clear search"
+                onClicked: search.clear()
+            }
+        }
+
     ListView {
         id: assetsListView
+        objectName: "mediaList"
         Layout.fillWidth: true
         Layout.fillHeight: true
         spacing: 0
         clip: true
-        model: Backend.assetsList
+        readonly property string query: search.text.trim().toLowerCase()
+        model: query.length ? root.assets.filter(a => (a.name + " " + a.kind +
+               (a.kind === "image" ? " photo" : "")).toLowerCase().includes(query)) : root.assets
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
         Column {
             anchors.centerIn: parent
-            anchors.margins: Design.s6
             visible: parent.count === 0
-            spacing: Design.s3
-            width: Math.min(parent.width - Design.s6 * 2, 240)
-
-            Rectangle {
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: 36
-                height: 28
-                color: "transparent"
-                Rectangle { x: 0; y: 4; width: 22; height: 8; color: Design.textPrimary }
-                Rectangle { x: 14; y: 16; width: 22; height: 8; color: Design.textPrimary }
-            }
+            spacing: Design.s4
+            width: parent.width - Design.s6 * 2
             Text {
                 width: parent.width
-                text: "Build your source bin"
+                text: root.assets.length ? "No matching media" : "Project media"
                 color: Design.textPrimary
-                font.pixelSize: Design.tTitle
+                font.pixelSize: Design.tBodyLg
                 font.weight: Design.wSemibold
                 horizontalAlignment: Text.AlignHCenter
             }
             Text {
                 width: parent.width
-                text: "Drop video, audio, images, or a .cutcap project here."
+                text: root.assets.length ? "Try a filename, video, photo or audio." :
+                    "Imported files stay here. Drag one to the timeline to use it again."
                 color: Design.textSecondary
                 font.pixelSize: Design.tBody
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
-            }
-            ActionButton {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: "Import Media"
-                flat: true
-                onClicked: root.importRequested()
             }
         }
 
@@ -122,7 +151,7 @@ Rectangle {
                     width: parent.width
                     height: 1
                     color: Design.borderHairline
-                    visible: index < assetsListView.count - 1
+                    visible: delegateRoot1.index < assetsListView.count - 1
                 }
 
                 property string assetId: delegateRoot1.modelData.id
@@ -228,6 +257,7 @@ Rectangle {
 
                                 TextMetrics {
                                     id: fullMetaMetrics
+                                    font.family: Design.fontMono
                                     font.pixelSize: Design.tCaption
                                     text: metaSlot.fullMeta
                                 }
@@ -272,7 +302,7 @@ Rectangle {
                                         implicitWidth: Design.hCompact
                                         horizontalPadding: Design.s2
                                         textColor: Design.danger
-                                        toolTipText: "Remove from media bin"
+                                        toolTipText: "Remove this file and all its clips from the project"
                                         onClicked: Backend.removeAsset(delegateRoot1.modelData.id)
                                     }
                                     Item { Layout.fillWidth: true }
@@ -291,6 +321,7 @@ Rectangle {
                     hoverEnabled: true
                     preventStealing: true
                     drag.target: assetCard
+                    onDoubleClicked: Backend.addAssetToTimeline(assetCard.assetId, assetCard.assetKind === "audio" ? 2 : 0)
                     onReleased: {
                         assetCard.Drag.drop()
                         assetCard.x = 0

@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import CutCap
+import "Transitions.js" as Transitions
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
@@ -21,6 +22,8 @@ Rectangle {
         baseLane.sync(forceSeek)
         overlayLane.sync(forceSeek)
         audioLane.sync(forceSeek)
+        for (let i = 0; i < mixPlayers.count; ++i)
+            mixPlayers.itemAt(i)?.sync(forceSeek)
     }
 
     Component.onCompleted: syncLanes(true)
@@ -37,6 +40,21 @@ Rectangle {
         role: "audio"
         audioOnly: true
         lane: Backend.audioLane
+        readonly property var mix: lane.mix || []
+    }
+
+    Repeater {
+        id: mixPlayers
+        model: audioLane.mix.length
+        delegate: PreviewLane {
+            required property int index
+            objectName: "mixLane_" + index
+            audioOnly: true
+            role: "mix"
+            lane: audioLane.mix[index] || ({})
+            readonly property string currentId: lane.clipId || ""
+            onCurrentIdChanged: Qt.callLater(sync, true)
+        }
     }
 
     ColumnLayout {
@@ -101,22 +119,57 @@ Rectangle {
 
                 readonly property real pixelScale: height / Math.max(1, Backend.projectHeight)
 
-                PreviewLane {
-                    id: baseLane
-                    objectName: "baseLane"
-                    role: "base"
+                // Only allocate the second decoder and GPU layers during a join.
+                component VisualLane: Item {
+                    id: visual
+                    required property string role
+                    required property var stateMap
                     anchors.fill: parent
-                    lane: Backend.baseLane
-                }
+                    function sync(forceSeek) {
+                        incoming.sync(forceSeek)
+                        if (tail.item)
+                            tail.item.sync(forceSeek)
+                    }
 
-                PreviewLane {
-                    id: overlayLane
-                    objectName: "overlayLane"
-                    role: "overlay"
-                    anchors.fill: parent
-                    fitToMedia: true
-                    lane: Backend.overlayLane
+                    Loader {
+                        id: tail
+                        anchors.fill: parent
+                        active: !!visual.stateMap.outgoing
+                        sourceComponent: PreviewLane {
+                            outgoing: true
+                            role: "tail"
+                            fitToMedia: visual.role === "overlay"
+                            lane: visual.stateMap.outgoing || ({})
+                            Component.onCompleted: sync(true)
+                        }
+                    }
+                    ShaderEffectSource {
+                        id: previousTexture
+                        anchors.fill: parent
+                        visible: false
+                        hideSource: true
+                        sourceItem: tail.item
+                    }
+                    PreviewLane {
+                        id: incoming
+                        objectName: visual.role + "Lane"
+                        role: visual.role
+                        anchors.fill: parent
+                        fitToMedia: role === "overlay"
+                        lane: visual.stateMap
+                        opacity: tail.active ? 1 : (lane.progress ?? 1)
+                        layer.enabled: tail.active
+                        layer.effect: ShaderEffect {
+                            property var source
+                            property var previous: previousTexture
+                            property real progress: visual.stateMap.progress ?? 1
+                            property int style: Transitions.indexOf(visual.stateMap.transition) - 1
+                            fragmentShader: "qrc:/shaders/transition.frag.qsb"
+                        }
+                    }
                 }
+                VisualLane { id: baseLane; role: "base"; stateMap: Backend.baseLane }
+                VisualLane { id: overlayLane; role: "overlay"; stateMap: Backend.overlayLane }
 
                 // A gap in the timeline plays as black, like the export. Only an empty project gets
                 // the intake slate, with one clear action instead of competing empty states.
@@ -126,39 +179,29 @@ Rectangle {
                     visible: parent.emptyProject
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "Start with a cut."
+                        text: "Start a project"
                         color: Design.textPrimary
-                        font.pixelSize: Design.tDisplay
+                        font.pixelSize: canvasBox.width < 230 ? Design.tBodyLg : Design.tDisplay
+                        visible: canvasBox.width >= 150 && canvasBox.height >= 86
                         font.weight: Design.wSemibold
                     }
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "Drop video, images, or audio here.\nCtrl+O also opens files."
+                        visible: canvasBox.height >= 126 && canvasBox.width >= 230
+                        text: "Drop videos, photos and music here\nor choose files with Ctrl+O."
                         color: Design.textSecondary
                         font.pixelSize: Design.tBody
                         horizontalAlignment: Text.AlignHCenter
                     }
                     ActionButton {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "Import Media"
+                        text: canvasBox.width >= 160 ? "Import Media" : "Import"
                         highlighted: true
                         fontPixelSize: Design.tBody
                         horizontalPadding: Design.s6
                         verticalPadding: Design.s3
                         onClicked: root.importRequested()
                     }
-                }
-
-                Text {
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    anchors.margins: Design.s4
-                    visible: parent.emptyProject
-                    text: "00:00:00"
-                    color: Design.textSecondary
-                    opacity: 0.18
-                    font.family: Design.fontMono
-                    font.pixelSize: Design.tDisplay
                 }
 
                 Repeater {

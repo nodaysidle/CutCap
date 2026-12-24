@@ -74,7 +74,7 @@ public:
     QString projectTitle() const { return m_project.title; }
     QString projectPath() const { return m_projectPath; }
     bool dirty() const { return m_dirty; }
-    double totalDuration() const { return std::max(10.0, m_project.totalDurationSec()); }
+    double totalDuration() const { return m_project.totalDurationSec(); }
     double playheadSec() const { return m_playheadSec; }
     bool playing() const { return m_playing; }
     double zoomPxPerSec() const { return m_zoomPxPerSec; }
@@ -232,6 +232,8 @@ private:
     double snapTime(double sec, int track, const QString &ignoreClipId = {}) const;
     const TimelineClip *clipAtPlayhead(Lane lane) const;
     QVariantMap laneMap(Lane lane) const;
+    QVariantMap frameMap(const TimelineClip &clip, double local) const;
+    QString placeAsset(const MediaAsset &asset, int track, double startSec);
     void advancePlayhead(double sec);
     void refreshLanes();
     void refreshActiveTexts(bool force);
@@ -273,6 +275,7 @@ private:
     double m_exportProgress = 0.0;
     QString m_exportTempAss;
     QString m_exportOutputPath;
+    std::unique_ptr<QTemporaryFile> m_exportStage;
     QString m_exportStderrTail; // last 2 KB of ffmpeg stderr, kept because the ready-read handler drains it
     bool m_exportCancelled = false;
 

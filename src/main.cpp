@@ -23,13 +23,13 @@ int main(int argc, char *argv[]) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
         QGuiApplication app(argc, argv);
         app.setApplicationName("cutcap");
-        app.setApplicationVersion("0.1.0");
+        app.setApplicationVersion("0.2.0");
         return Cli::run(rawArgs);
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("cutcap");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
     app.setDesktopFileName("cutcap");
     app.setWindowIcon(QIcon::fromTheme("cutcap"));
     QFont uiFont("Adwaita Sans");
@@ -52,8 +52,7 @@ int main(int argc, char *argv[]) {
 
     // Support `cutcap open <file>...` or `cutcap <file>...`. A desktop launcher expands `%F` to
     // nothing, so `cutcap open` on its own must open an empty project, not import a file "open".
-    for (const QString &file : Cli::guiFiles(rawArgs))
-        backend.importSingleMedia(file);
+    backend.importMedia(QVariant(Cli::guiFiles(rawArgs)).toList());
 
     QQmlApplicationEngine engine;
     engine.load(QUrl("qrc:/qml/Main.qml"));

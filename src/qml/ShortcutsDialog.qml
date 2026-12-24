@@ -68,6 +68,7 @@ Dialog {
                         ["Space", "Play / Pause"],
                         ["S or Ctrl+B", "Split clip at playhead"],
                         ["Left / Right", "Step playhead ±0.1s"],
+                        ["Shift+Z", "Fit timeline to window"],
                         ["Ctrl+A", "Select all clips"],
                         ["Esc", "Clear clip selection"],
                         ["Delete / Backspace", "Delete selected clip or text"],

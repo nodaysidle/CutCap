@@ -11,6 +11,9 @@ Item {
     property string role: "base"
     property var lane: ({})
     property bool audioOnly: false
+    property bool outgoing: false
+    readonly property bool hold: lane.hold === true
+    onHoldChanged: if (outgoing) Qt.callLater(sync, true)
     property bool fitToMedia: false
 
     readonly property bool active: lane.active === true
@@ -28,6 +31,8 @@ Item {
     visible: active && !audioOnly
 
     function currentLane() {
+        if (outgoing || role === "mix")
+            return lane
         if (role === "base")
             return Backend.baseLane
         if (role === "overlay")
@@ -37,6 +42,7 @@ Item {
 
     // forceSeek: the user moved the playhead (or edited the clip while paused).
     // Otherwise the clock lane is never re-seeked while playing, so audio stays continuous.
+    property string syncedClip: ""
     function sync(forceSeek) {
         const d = currentLane()
         if (!d.active || d.isImage) {
@@ -44,6 +50,8 @@ Item {
                 mediaPlayer.pause()
             return
         }
+        const changedClip = syncedClip !== d.clipId
+        syncedClip = d.clipId
         if (mediaPlayer.source.toString() !== d.url) {
             mediaPlayer.source = d.url
             return
@@ -54,12 +62,12 @@ Item {
         const playingClock = Backend.playing && Backend.clockLane === role
         const drift = Math.abs(mediaPlayer.position - d.positionMs)
         let seeked = false
-        if (forceSeek ? drift > 15 : (!playingClock && drift > 300)) {
+        if ((forceSeek || changedClip) ? drift > 15 : (!playingClock && drift > 300)) {
             mediaPlayer.position = d.positionMs
             seeked = true
         }
 
-        if (Backend.playing) {
+        if (Backend.playing && !d.hold) {
             const ended = mediaPlayer.mediaStatus === MediaPlayer.EndOfMedia && !seeked
             if (mediaPlayer.playbackState !== MediaPlayer.PlayingState && !ended)
                 mediaPlayer.play()
@@ -96,7 +104,7 @@ Item {
                 if (!d.active || source.toString() !== d.url)
                     return
                 position = d.positionMs
-                if (Backend.playing)
+                if (Backend.playing && !d.hold)
                     play()
                 else
                     pause()

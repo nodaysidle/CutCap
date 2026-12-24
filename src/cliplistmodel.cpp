@@ -8,7 +8,7 @@ namespace {
 const QList<QByteArray> kRoleNames = {
     "id", "assetId", "sourcePath", "name", "kind", "track",
     "timelineStartSec", "sourceInSec", "durationSec", "sourceDurationSec",
-    "speed", "volume", "muted",
+    "speed", "volume", "muted", "fadeInSec", "fadeOutSec",
     "brightness", "contrast", "saturation", "blur", "vignette",
     "transitionIn", "transitionDurationSec",
     "audioDenoise", "audioVoiceClarity", "audioNormalize", "audioCompress",

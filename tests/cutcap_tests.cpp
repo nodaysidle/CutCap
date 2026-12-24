@@ -187,7 +187,6 @@ struct UiHarness {
     // state (imports, clip moves) first, exactly like the app does before Main.qml reads it.
     static UiHarness create(const QString &workDir) {
         UiHarness h;
-        QQuickStyle::setStyle("Material");
         h.theme = std::make_unique<Theme>(workDir);
         h.design = std::make_unique<Design>(*h.theme);
         h.backend = std::make_unique<Backend>();
@@ -246,6 +245,7 @@ private slots:
     // Thumbnails, filmstrips and recordings land in per-run directories, never in the developer's
     // own ~/.cache or ~/.local/share.
     void initTestCase() {
+        QQuickStyle::setStyle("Material");
         QVERIFY(m_xdgRoot.isValid());
         QVERIFY(QDir().mkpath(m_xdgRoot.path() + "/cache"));
         QVERIFY(QDir().mkpath(m_xdgRoot.path() + "/data"));
@@ -311,7 +311,7 @@ private slots:
         QVERIFY(d.hCompact() >= d.tBodyLg() + 8);   // a 24px control can hold 13px text with padding
         QVERIFY(contrastRatio(d.textPrimary(), d.surfacePanel()) >= 7.0);
         QVERIFY(contrastRatio(d.textSecondary(), d.surfaceRaised()) >= 4.5);
-        QVERIFY(d.alpha("#112233", 0.5).endsWith("80"));
+        QCOMPARE(QColor(d.alpha("#112233", 0.5)), QColor(17, 34, 51, 128));
     }
 
     // A family without the weights the UI asks for makes Qt fall back to a slanted face (Nimbus
@@ -474,6 +474,8 @@ private slots:
         c.speed = 2.0;
         c.volume = 1.5;
         c.muted = true;
+        c.fadeInSec = 0.3;
+        c.fadeOutSec = 0.8;
         c.brightness = 0.2;
         c.contrast = 1.4;
         c.saturation = 0.6;
@@ -517,7 +519,7 @@ private slots:
 
         // If a count changes a field was added or removed: set it above, then update the number.
         QCOMPARE(a.toJson().keys().size(), 12);
-        QCOMPARE(c.toJson().keys().size(), 30);
+        QCOMPARE(c.toJson().keys().size(), 32);
         QCOMPARE(t.toJson().keys().size(), 12);
 
         QTemporaryDir dir;
@@ -1195,6 +1197,32 @@ private slots:
                  qPrintable(b.statusMessage()));
     }
 
+    void cancelKeepsPreviousExport() {
+        QTemporaryDir dir;
+        const QString vid = makeSampleVideo(dir.path(), "movie.mp4", "blue", 8.0);
+        QVERIFY(!vid.isEmpty());
+        Backend b;
+        QTRY_VERIFY_WITH_TIMEOUT(b.capabilities().value("encoders").toMap().value("h264").toBool(), 15000);
+        b.importSingleMedia(vid);
+        waitForImports(b);
+        const auto out = dir.filePath("keep.mp4");
+        QVERIFY(QFile::copy(vid, out));
+        QFile before(out);
+        QVERIFY(before.open(QIODevice::ReadOnly));
+        const auto original = before.readAll();
+        QVERIFY(!original.isEmpty());
+        before.close();
+        QSignalSpy finished(&b, &Backend::exportFinished);
+        b.startExport(out, "high", "h264", "project");
+        QTRY_VERIFY_WITH_TIMEOUT(b.exportProgress() > 0, 20000);
+        QVERIFY(b.exporting());
+        b.cancelExport();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 20000);
+        QCOMPARE(finished.first().at(1).toString(), "cancelled");
+        QVERIFY(before.open(QIODevice::ReadOnly));
+        QCOMPARE(before.readAll(), original);
+    }
+
     // Cancelling must remove the half-written file and must not be reported as a failure reason.
     void testCancelRemovesPartial() {
         QTemporaryDir dir;
@@ -1210,7 +1238,8 @@ private slots:
         const QString out = dir.path() + "/partial.mp4";
         QSignalSpy finished(&b, &Backend::exportFinished);
         b.startExport(out, "high", "h264", "project");
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out), 20000);
+        const auto files = [&] { return QDir(dir.path()).entryList(QDir::Files | QDir::Hidden); };
+        QTRY_VERIFY_WITH_TIMEOUT(b.exportProgress() > 0 && files().size() > 1, 20000);
         QVERIFY2(b.exporting(), "the export finished before it could be cancelled");
 
         b.cancelExport();
@@ -1220,6 +1249,7 @@ private slots:
         QCOMPARE(result.value(1).toString(), QString("cancelled"));
         QVERIFY2(!QFileInfo::exists(out), "cancel must remove the partial output");
         QCOMPARE(b.statusMessage(), QString("Export cancelled"));
+        QCOMPARE(files(), QStringList{QFileInfo(vid).fileName()});
     }
 
     // An export that runs to the end must say so, write a playable file of the right length, and
@@ -1234,8 +1264,7 @@ private slots:
         b.importSingleMedia(vid);
         waitForImports(b);
         b.addTextAtPlayhead("Burned in");
-        // An export runs as long as the longest item on the timeline. Backend::totalDuration() has a
-        // 10 s floor, so the longest end is taken from the clip and text lists instead.
+        // An export runs as long as the longest item on the timeline.
         double expected = 0.0;
         for (const QVariant &c : b.clipsList())
             expected = std::max(expected, c.toMap().value("timelineStartSec").toDouble() + c.toMap().value("durationSec").toDouble());
@@ -1280,10 +1309,10 @@ private slots:
             b.importSingleMedia(vid);
             waitForImports(b);
             b.startExport(out, "high", "h264", "project");
-            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out), 20000);
+            QTRY_VERIFY_WITH_TIMEOUT(b.exportProgress() > 0 && QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).size() > 1, 20000);
             QVERIFY2(b.exporting(), "the export finished before the app was closed");
         }
-        QVERIFY2(!QFileInfo::exists(out), "quitting mid-export left a partial output file");
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden), QStringList{QFileInfo(vid).fileName()});
     }
 
     void testCloseAsksWhileExporting() {
@@ -1292,7 +1321,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "src.mp4", "0x224466", 8.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;
@@ -1324,7 +1352,7 @@ private slots:
 
         const QString out = dir.path() + "/busy.mp4";
         backend.startExport(out, "high", "h264", "project");
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.exportProgress() > 0, 20000);
         QVERIFY2(backend.exporting(), "the export finished before the window was closed");
 
         window->close();
@@ -1640,13 +1668,15 @@ private slots:
             QTest::mouseMove(window, from + (to - from) * i / 20);
             QTest::qWait(10);
         }
+        const double scrollAtDrop = flick->property("contentX").toDouble();
+        const auto pointer = flick->mapFromScene(to);
+        QVERIFY(scrollAtDrop > 0 && flick->boundingRect().contains(pointer));
+        const double expectedSec = (scrollAtDrop + pointer.x()) / backend.zoomPxPerSec();
         QTest::mouseRelease(window, Qt::LeftButton, {}, to);
         QTRY_COMPARE(backend.clipsList().size(), clipsBefore + 1);
 
         const QVariantMap dropped = backend.clipsList().last().toMap();
         QCOMPARE(dropped.value("track").toInt(), 0);
-        const double expectedSec = dropLocal.x() / 60.0;
-        QVERIFY2(expectedSec > 400.0 / 60.0, "drop point should be in the scrolled-off region");
         QVERIFY2(std::abs(dropped.value("timelineStartSec").toDouble() - expectedSec) < 0.15,
                  qPrintable(QString("dropped at %1s, expected %2s")
                                 .arg(dropped.value("timelineStartSec").toDouble())
@@ -1739,13 +1769,15 @@ private slots:
         // so viewport x 250 is content x 650.
         const qreal laneY = dropV1->mapToItem(flick, QPointF(0, dropV1->height() / 2)).y();
         const QPointF onV1 = flick->mapToScene(QPointF(250, laneY));
-        const double atV1 = (flick->property("contentX").toDouble() + 250.0) / 60.0;
+        const auto timeAtPointer = [&](const QPointF &scene) {
+            return (flick->property("contentX").toDouble() + flick->mapFromScene(scene).x()) / backend.zoomPxPerSec();
+        };
         QVariant target;
         QVERIFY(QMetaObject::invokeMethod(panel, "dropTargetFor", Q_RETURN_ARG(QVariant, target),
                                           Q_ARG(QVariant, onV1.x()), Q_ARG(QVariant, onV1.y())));
         QVERIFY2(target.canConvert<QVariantMap>(), "a point over V1 must resolve to a lane");
         QCOMPARE(target.toMap().value("track").toInt(), 0);
-        QVERIFY(target.toMap().value("atSec").toDouble() >= 0.0);
+        QCOMPARE(target.toMap().value("atSec").toDouble(), timeAtPointer(onV1));
         // Over the track-label column (outside the Flickable) must not claim a lane, even scrolled.
         QVariant overLabels;
         const QPointF labelsPoint = flick->mapToScene(QPointF(-40, laneY));
@@ -1764,12 +1796,14 @@ private slots:
         QMimeData mime;
         mime.setUrls({QUrl::fromLocalFile(desktopFile)});
         const int beforeFileDrop = backend.clipsList().size();
-        const QPoint dropPoint = onV1.toPoint();
+        const QPointF dropPoint = onV1;
         QDragEnterEvent enter(dropPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QDragMoveEvent move(dropPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QDropEvent drop(dropPoint, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QCoreApplication::sendEvent(window, &enter);
         QCoreApplication::sendEvent(window, &move);
+        QVERIFY(flick->boundingRect().contains(flick->mapFromScene(drop.position())));
+        const double atV1 = timeAtPointer(drop.position());
         QCoreApplication::sendEvent(window, &drop);
         waitForImports(backend);
         QTRY_COMPARE(backend.clipsList().size(), beforeFileDrop + 1);
@@ -2297,6 +2331,230 @@ private slots:
         p = Project::loadFromFile(proj, &ok);
         QVERIFY(ok);
         QCOMPARE(p.clips.size(), 2);
+    }
+
+    void themeOpacityKeepsHue() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        Design design(theme);
+        const QColor original(design.surfaceSunken());
+        QColor scrim(design.alpha(original.name(), 0.72));
+        QVERIFY(scrim.isValid());
+        QCOMPARE(scrim.name(), original.name());
+        QCOMPARE(scrim.alpha(), qRound(255 * 0.72));
+    }
+
+    void fitTimelineAndFindMedia() {
+        QTemporaryDir dir;
+        auto ui = UiHarness::loadMain(dir.path());
+        QVERIFY(ui.window && QTest::qWaitForWindowExposed(ui.window));
+        auto &b = *ui.backend;
+        const QString path = uiSampleVideo("scene.mp4", "blue", 1.6);
+        b.importMedia({path, uiSampleTone()});
+        waitForImports(b);
+        QVERIFY(b.project().clips.size() >= 2);
+        const auto firstId = b.project().clips.first().id;
+        const auto lastId = b.selectedClipId();
+        auto *root = ui.window->contentItem();
+        auto *flick = findItem(root, "timelineFlick");
+        QVERIFY(flick && flick->width() > 0);
+        b.moveClip(lastId, flick->width() * 5 / b.zoomPxPerSec(), 2);
+        QTRY_VERIFY(flick->property("contentWidth").toDouble() > flick->width());
+        flick->setProperty("contentX", flick->width());
+        auto *fit = findItem(root, "fitTimeline");
+        QVERIFY(fit && fit->isVisible());
+        QTest::mouseClick(ui.window, Qt::LeftButton, {}, fit->mapToScene(fit->boundingRect().center()).toPoint());
+        auto inside = [&](const QString &id) {
+            auto *item = findClipBody(root, id);
+            if (!item || !item->isVisible() || item->width() <= 0)
+                return false;
+            const auto rect = item->mapRectToItem(flick, item->boundingRect());
+            return rect.left() >= -0.5 && rect.right() <= flick->width() + 0.5;
+        };
+        QTRY_VERIFY(inside(firstId) && inside(lastId));
+        auto *search = findItem(root, "mediaSearch");
+        QVERIFY(search && search->isVisible());
+        QTest::mouseClick(ui.window, Qt::LeftButton, {}, search->mapToScene(search->boundingRect().center()).toPoint());
+        QTRY_VERIFY(search->hasActiveFocus());
+        for (auto key : {Qt::Key_W, Qt::Key_A, Qt::Key_V})
+            QTest::keyClick(ui.window, key);
+        auto *list = findItem(root, "mediaList");
+        QVERIFY(list);
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        auto *card = list->property("currentItem").value<QQuickItem *>();
+        QVERIFY(card && findItem(card, "assetCard"));
+        QCOMPARE(findItem(card, "assetCard")->property("assetKind").toString(), "audio");
+        QTest::keyClick(ui.window, Qt::Key_Escape);
+        QTRY_COMPARE(list->property("count").toInt(), b.assetsList().size());
+    }
+
+    void musicCanEndWithPicture() {
+        QTemporaryDir dir;
+        auto ui = UiHarness::loadMain(dir.path());
+        QVERIFY(ui.window && QTest::qWaitForWindowExposed(ui.window));
+        auto &b = *ui.backend;
+        b.importMedia({uiSampleVideo("scene.mp4", "blue", 1.6), uiSampleTone()});
+        waitForImports(b);
+        const double pictureEnd = b.project().nextTrackEndSec(0);
+        QVERIFY(b.project().clips.size() >= 2);
+        const auto sound = b.project().clips.constLast();
+        QVERIFY(pictureEnd > 0 && sound.timelineEndSec() > pictureEnd);
+        auto *root = ui.window->contentItem();
+        auto *trim = findItem(root, "trimToPicture");
+        QVERIFY(trim && trim->isVisible());
+        const auto point = trim->mapToScene(trim->boundingRect().center());
+        QVERIFY(root->boundingRect().contains(point));
+        QTest::mouseClick(ui.window, Qt::LeftButton, {}, point.toPoint());
+        QTRY_COMPARE(b.project().nextTrackEndSec(2), pictureEnd);
+        QCOMPARE(b.totalDuration(), pictureEnd);
+        b.undo();
+        QCOMPARE(b.totalDuration(), sound.timelineEndSec());
+    }
+
+    void overlappingAudioPreview() {
+        QTemporaryDir dir;
+        auto ui = UiHarness::loadMain(dir.path());
+        QVERIFY(ui.window && QTest::qWaitForWindowExposed(ui.window));
+        auto &b = *ui.backend;
+        b.importSingleMedia(uiSampleTone());
+        waitForImports(b);
+        QVERIFY(!b.project().clips.isEmpty());
+        const auto music = b.project().clips.constFirst();
+        const auto voice = b.addAssetToTimeline(music.assetId, 2, music.durationSec / 2);
+        b.setPlayheadSec(music.durationSec * 0.75);
+        QCOMPARE(b.audioLane()["clipId"].toString(), voice);
+        auto *second = findItem(ui.window->contentItem(), "mixLane_0");
+        QVERIFY(second);
+        auto state = [&] { return second->property("lane").toMap(); };
+        QCOMPARE(state()["clipId"].toString(), music.id);
+        QCOMPARE(state()["positionMs"].toLongLong(), qint64(b.playheadSec() * 1000));
+        auto *player = second->property("player").value<QObject *>();
+        QVERIFY(player);
+        QTRY_COMPARE(player->property("source").toUrl().toLocalFile(), music.sourcePath);
+        b.setLaneState(2, "muted", true);
+        QTRY_VERIFY(state()["muted"].toBool());
+        b.setPlayheadSec(music.timelineEndSec());
+        QTRY_VERIFY(!findItem(ui.window->contentItem(), "mixLane_0"));
+        QCOMPARE(b.audioLane()["clipId"].toString(), voice);
+    }
+
+    void orderedMixedBatch() {
+        QTemporaryDir dir;
+        const QString photo = dir.filePath("photo.png");
+        QImage still(320, 180, QImage::Format_RGB32);
+        still.fill(Qt::red);
+        QVERIFY(still.save(photo));
+        const QString movie = uiSampleVideo("scene.mp4", "blue", 1.6);
+        const QString audio = uiSampleTone();
+        QVERIFY(!movie.isEmpty() && !audio.isEmpty());
+        Backend b;
+        b.importSingleMedia(photo);
+        waitForImports(b);
+        QVERIFY(!b.project().clips.isEmpty());
+        const auto first = b.project().clips.constFirst();
+        const QVariantList files{movie, audio, photo, audio};
+        b.importMedia(files);
+        waitForImports(b);
+        auto verifyPlacement = [&](double pictureStart, double soundStart) {
+            const auto &clips = b.project().clips;
+            QVERIFY(clips.size() >= files.size());
+            for (int i = 0; i < files.size(); ++i) {
+                const auto &c = clips.at(clips.size() - files.size() + i);
+                QCOMPARE(c.sourcePath, files.at(i).toString());
+                const bool sound = c.sourcePath == audio;
+                QCOMPARE(c.track, sound ? 2 : 0);
+                double &cursor = sound ? soundStart : pictureStart;
+                QCOMPARE(c.timelineStartSec, cursor);
+                cursor = c.timelineEndSec();
+            }
+        };
+        verifyPlacement(first.timelineEndSec(), 0);
+        const double edge = b.project().nextTrackEndSec(0);
+        b.importMediaAt(files, 0, edge + 0.06);
+        waitForImports(b);
+        verifyPlacement(edge, edge + 0.06);
+        for (const auto &point : b.transitionPoints())
+            QVERIFY(point.toMap().value("track").toInt() != 2);
+        QVERIFY(!b.transitionPoints().isEmpty());
+    }
+
+    void photoTimingAndAudioFades() {
+        QTemporaryDir dir;
+        const QString photo = dir.filePath("still.png");
+        QImage still(320, 180, QImage::Format_RGB32);
+        still.fill(Qt::green);
+        QVERIFY(still.save(photo));
+        Backend b;
+        b.importMediaAt({photo, photo}, 0, 0);
+        waitForImports(b);
+        b.importSingleMedia(uiSampleTone());
+        waitForImports(b);
+        const auto original = b.project().clips;
+        QVERIFY(original.size() >= 3);
+        const auto &picture = original.first();
+        const auto &sound = original.last();
+        QCOMPARE(sound.kind, "audio");
+        const double shorter = picture.durationSec / 2;
+        b.updateClipProperty(picture.id, "photoDuration", shorter);
+        QCOMPARE(b.project().clips.first().durationSec, shorter);
+        QCOMPARE(b.project().clips.at(1).timelineStartSec, b.project().clips.first().timelineEndSec());
+        QCOMPARE(b.project().clips.last().timelineStartSec, sound.timelineStartSec);
+        b.undo();
+        QCOMPARE(b.project().clips.at(1).timelineStartSec, picture.timelineEndSec());
+        const double fade = sound.durationSec / 4;
+        b.updateClipProperty(sound.id, "fadeInSec", fade);
+        b.updateClipProperty(sound.id, "fadeOutSec", fade);
+        const auto file = dir.filePath("mix.cutcap");
+        QVERIFY(b.saveProject(file));
+        QVERIFY(b.openProject(file));
+        auto gainAt = [&](double offset) {
+            b.setPlayheadSec(sound.timelineStartSec + offset);
+            return b.audioLane().value("volume").toDouble();
+        };
+        QCOMPARE(gainAt(fade / 2), sound.volume / 2);
+        QCOMPARE(gainAt(sound.durationSec / 2), sound.volume);
+        QCOMPARE(gainAt(sound.durationSec - fade / 2), sound.volume / 2);
+        const QString graph = MediaEngine::buildExportArgs(b.project(), "mix.mp4", {}, {}).join(" ");
+        QVERIFY(graph.contains("afade=t=in:st=0:d=" + QString::number(fade, 'f', 3)));
+        QVERIFY(graph.contains("afade=t=out:st=" + QString::number(sound.durationSec - fade, 'f', 3)));
+        waitForImports(b);
+    }
+
+    void previewTransitionAtJoin() {
+        QTemporaryDir dir;
+        QVariantList photos;
+        for (const auto &color : {QColor(Qt::red), QColor(Qt::blue)}) {
+            QImage still(320, 180, QImage::Format_RGB32);
+            still.fill(color);
+            QString path = dir.filePath(color == Qt::red ? "Day.png" : "Night.png");
+            QVERIFY(still.save(path));
+            photos.append(path);
+        }
+        auto ui = UiHarness::loadMain(dir.path());
+        QVERIFY(ui.window && QTest::qWaitForWindowExposed(ui.window));
+        Backend &b = *ui.backend;
+        b.importMediaAt(photos, 1, 0);
+        waitForImports(b);
+        QVERIFY(!b.transitionPoints().isEmpty());
+        const auto join = b.transitionPoints().first().toMap();
+        const QString left = join["firstId"].toString(), right = join["secondId"].toString();
+        b.setTransitionBetween(left, right, "wipeleft");
+        const auto incoming = b.project().clips.last();
+        b.setPlayheadSec(incoming.timelineStartSec + incoming.transitionDurationSec / 2);
+        auto *canvas = findItem(ui.window->contentItem(), "previewCanvas");
+        QVERIFY(canvas && canvas->isVisible());
+        auto sample = [&](double fraction) {
+            const auto image = ui.window->grabWindow();
+            const auto p = canvas->mapToScene({canvas->width() * fraction, canvas->height() / 2});
+            return image.pixelColor((p * image.devicePixelRatio()).toPoint());
+        };
+        QTRY_VERIFY(sample(0.25).red() > 200 && sample(0.75).blue() > 200);
+        b.setTransitionBetween(left, right, "fade", incoming.transitionDurationSec);
+        QTRY_VERIFY(sample(0.5).red() > 90 && sample(0.5).blue() > 90);
+        const auto graph = MediaEngine::buildExportArgs(b.project(), "out.mp4", {}, {}).join(" ");
+        QVERIFY(graph.contains("xfade=transition=fade"));
+        b.setPlayheadSec(incoming.timelineStartSec + incoming.transitionDurationSec);
+        QTRY_VERIFY(sample(0.5).blue() > 200 && sample(0.5).red() < 30);
     }
 
     void transitionBetweenAdjacentClips() {
@@ -2886,7 +3144,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "dirty.mp4", "0x336699", 1.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;
@@ -2956,7 +3213,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "builds.mp4", "0x336699", 2.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;
@@ -3083,7 +3339,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "long.mp4", "0x336699", 600.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;
@@ -3170,7 +3425,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "tiles.mp4", "0x336699", 2.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;
@@ -3248,7 +3502,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "keys.mp4", "0x663399", 2.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;
@@ -3331,7 +3584,6 @@ private slots:
         const QString vid = makeSampleVideo(dir.path(), "sliderkeys.mp4", "0x336699", 2.0);
         QVERIFY(!vid.isEmpty());
 
-        QQuickStyle::setStyle("Material");
         Theme theme(dir.path());
         Design design(theme);
         Backend backend;

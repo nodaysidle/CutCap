@@ -83,12 +83,26 @@ Backend::Backend(QObject *parent) : QObject(parent) {
         }
     });
 
+    connect(&m_exportProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        m_exportStage.reset();
+        if (!m_exportTempAss.isEmpty())
+            QFile::remove(m_exportTempAss);
+        emit exportStateChanged();
+        fail(m_exportProcess.errorString());
+        emit exportFinished(false, m_exportProcess.errorString());
+    });
+
     connect(&m_exportProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         if (!m_exportTempAss.isEmpty()) {
             QFile::remove(m_exportTempAss);
             m_exportTempAss.clear();
         }
-        const bool ok = (code == 0 && status == QProcess::NormalExit);
+        QString saveError;
+        const bool ok = !m_exportCancelled && code == 0 && status == QProcess::NormalExit &&
+                        m_exportStage && MediaEngine::commitExport(*m_exportStage, m_exportOutputPath, &saveError);
+        m_exportStage.reset();
         m_exportProgress = ok ? 1.0 : 0.0;
         emit exportStateChanged();
         if (ok) {
@@ -96,12 +110,11 @@ Backend::Backend(QObject *parent) : QObject(parent) {
             emit exportFinished(true, "Saved to " + m_exportOutputPath);
         } else if (m_exportCancelled) {
             m_exportCancelled = false;
-            QFile::remove(m_exportOutputPath);
             setStatus("Export cancelled");
             emit exportFinished(false, "cancelled");
         } else {
             m_exportStderrTail += QString::fromUtf8(m_exportProcess.readAllStandardError());
-            const QString reason = exportErrorReason(m_exportStderrTail);
+            const QString reason = saveError.isEmpty() ? exportErrorReason(m_exportStderrTail) : saveError;
             const QString err = reason.isEmpty() ? QString("ffmpeg exited with code %1").arg(code) : reason;
             fail("Export failed: " + err);
             emit exportFinished(false, err);
@@ -119,8 +132,8 @@ Backend::Backend(QObject *parent) : QObject(parent) {
         importAssetAsync(path, [this, startSec](const QString &assetId) {
             if (assetId.isEmpty())
                 return; // the import already reported the reason; leave the timeline untouched
-            addAssetToTimeline(assetId, 2, startSec);
-            setStatus("Voiceover recorded & added to Audio track");
+            if (!addAssetToTimeline(assetId, 2, startSec).isEmpty())
+                setStatus("Voiceover recorded & added to Audio track");
         });
     });
 }
@@ -129,8 +142,6 @@ Backend::~Backend() {
     if (m_exportProcess.state() != QProcess::NotRunning) {
         m_exportProcess.kill();
         m_exportProcess.waitForFinished(1000);
-        // Same rule as a cancelled export: a half-written file must not pass for a finished video.
-        QFile::remove(m_exportOutputPath);
     }
     if (m_voiceoverProcess.state() != QProcess::NotRunning) {
         m_voiceoverProcess.terminate();
@@ -259,8 +270,8 @@ void Backend::setPlaying(bool play) {
 }
 
 void Backend::setZoomPxPerSec(double px) {
-    const double next = std::clamp(px, 12.0, 240.0);
-    if (std::abs(next - m_zoomPxPerSec) < 0.1)
+    const double next = std::clamp(px, 0.01, 240.0);
+    if (std::abs(next - m_zoomPxPerSec) < 1e-6)
         return;
     m_zoomPxPerSec = next;
     emit viewChanged();
@@ -301,14 +312,58 @@ QVariantMap Backend::laneMap(Lane lane) const {
     if (!clip)
         return {{"active", false}, {"clipId", QString()}, {"url", QString()}, {"isImage", false}};
 
-    const bool hasProcessed = !clip->processedPath.isEmpty() && QFileInfo::exists(clip->processedPath);
-    const QString path = hasProcessed ? clip->processedPath : clip->sourcePath;
-    const bool isImage = clip->kind == "image" || (hasProcessed && clip->processedPath.endsWith(".png"));
     const double local = std::max(0.0, m_playheadSec - clip->timelineStartSec);
+    auto map = frameMap(*clip, local);
+    if (lane == Lane::Audio) {
+        // Only one player drives the clock. Other simultaneous music/voice
+        // clips still contribute to the mix, just as in the export graph.
+        QVariantList mix;
+        for (const auto &other : m_project.clips) {
+            if (&other == clip || (other.kind != "audio" && other.track != 2))
+                continue;
+            if (m_playheadSec >= other.timelineStartSec && m_playheadSec < other.timelineEndSec())
+                mix.append(frameMap(other, m_playheadSec - other.timelineStartSec));
+        }
+        map["mix"] = mix;
+        return map;
+    }
+    if (clip->transitionIn == "none")
+        return map;
+
+    const auto *previous = m_project.previousVisual(*clip);
+    const double duration = clip->transitionLength(previous);
+    if (local >= duration)
+        return map;
+    const double progress = local / duration;
+    map["progress"] = progress;
+    map["transition"] = previous ? clip->transitionIn : "fade";
+    if (previous) {
+        map["volume"] = map["volume"].toDouble() * progress;
+        const double extension = std::min(duration, previous->tailAvailable());
+        const double tailTime = m_playheadSec - previous->timelineEndSec();
+        const double lastFrame = std::max(0.0, previous->durationSec + previous->tailAvailable() - 1.0 / m_project.fps);
+        auto tail = frameMap(*previous, std::min(lastFrame, previous->durationSec + tailTime));
+        tail["hold"] = tailTime >= extension;
+        tail["volume"] = extension > 0.01 && previous->fadeOutSec <= 0
+            ? tail["volume"].toDouble() * std::clamp(1.0 - tailTime / extension, 0.0, 1.0) : 0;
+        map["outgoing"] = tail;
+    }
+    return map;
+}
+
+QVariantMap Backend::frameMap(const TimelineClip &source, double local) const {
+    const bool hasProcessed = !source.processedPath.isEmpty() && QFileInfo::exists(source.processedPath);
+    const QString path = hasProcessed ? source.processedPath : source.sourcePath;
+    const bool isImage = source.kind == "image" || (hasProcessed && source.processedPath.endsWith(".png"));
+    double gain = std::clamp(source.volume, 0.0, 1.0);
+    if (const double fade = source.fadeLength(source.fadeInSec); fade > 0)
+        gain *= std::clamp(local / fade, 0.0, 1.0);
+    if (const double fade = source.fadeLength(source.fadeOutSec); fade > 0)
+        gain *= std::clamp((source.durationSec - local) / fade, 0.0, 1.0);
 
     int mediaWidth = m_project.width;
     int mediaHeight = m_project.height;
-    const int assetIdx = m_project.findAssetIndex(clip->assetId);
+    const int assetIdx = m_project.findAssetIndex(source.assetId);
     if (assetIdx >= 0) {
         mediaWidth = m_project.assets[assetIdx].width;
         mediaHeight = m_project.assets[assetIdx].height;
@@ -316,26 +371,26 @@ QVariantMap Backend::laneMap(Lane lane) const {
 
     return {
         {"active", true},
-        {"clipId", clip->id},
-        {"kind", clip->kind},
+        {"clipId", source.id},
+        {"kind", source.kind},
         {"url", QUrl::fromLocalFile(path).toString()},
         {"isImage", isImage},
-        {"positionMs", isImage ? qint64(0) : qint64((local * clip->speed + clip->sourceInSec) * 1000.0)},
-        {"volume", std::clamp(clip->volume, 0.0, 1.0)},
-        {"muted", clip->muted || !m_project.laneAudible(lane == Lane::Audio ? 2 : int(lane))},
-        {"speed", clip->speed},
+        {"positionMs", isImage ? qint64(0) : qint64((local * source.speed + source.sourceInSec) * 1000.0)},
+        {"volume", gain},
+        {"muted", source.muted || !m_project.laneAudible(source.kind == "audio" ? 2 : source.track)},
+        {"speed", source.speed},
         {"mediaWidth", mediaWidth},
         {"mediaHeight", mediaHeight},
-        {"transform", transformMap(clip->evaluateAt(local))},
-        {"brightness", clip->brightness},
-        {"contrast", clip->contrast},
-        {"saturation", clip->saturation},
-        {"blur", clip->blur},
-        {"vignette", clip->vignette},
-        {"chromaKey", clip->bgRemovalMode == "chromakey"},
-        {"chromaColor", clip->chromaColor},
-        {"chromaSimilarity", clip->chromaSimilarity},
-        {"chromaBlend", clip->chromaBlend},
+        {"transform", transformMap(source.evaluateAt(local))},
+        {"brightness", source.brightness},
+        {"contrast", source.contrast},
+        {"saturation", source.saturation},
+        {"blur", source.blur},
+        {"vignette", source.vignette},
+        {"chromaKey", source.bgRemovalMode == "chromakey"},
+        {"chromaColor", source.chromaColor},
+        {"chromaSimilarity", source.chromaSimilarity},
+        {"chromaBlend", source.chromaBlend},
     };
 }
 
@@ -351,7 +406,20 @@ QVariantMap Backend::selectedClip() const {
     const int idx = m_project.findClipIndex(m_selectedClipId);
     if (idx < 0)
         return {};
-    return m_project.clips[idx].toJson().toVariantMap();
+    const auto &clip = m_project.clips.at(idx);
+    auto map = clip.toJson().toVariantMap();
+    const auto *previous = m_project.previousVisual(clip);
+    if (clip.kind == "audio") {
+        const double pictureEnd = std::max(m_project.nextTrackEndSec(0), m_project.nextTrackEndSec(1));
+        if (pictureEnd >= clip.timelineStartSec + 0.2 && pictureEnd < clip.timelineEndSec())
+            map["trimToPictureSec"] = pictureEnd - clip.timelineStartSec;
+    }
+    map["hasJoin"] = previous != nullptr;
+    map["transitionLimit"] = clip.transitionLimit(previous);
+    map["transitionDurationSec"] = std::min(clip.transitionDurationSec, clip.transitionLimit(previous));
+    const int asset = m_project.findAssetIndex(clip.assetId);
+    map["hasAudio"] = asset >= 0 ? m_project.assets.at(asset).hasAudio : clip.kind != "image";
+    return map;
 }
 
 QVariantMap Backend::selectedText() const {
@@ -415,7 +483,7 @@ QVariantList Backend::activeTexts() const {
 QVariantList Backend::transitionPoints() const {
     // Sort by lane then start so only neighbouring clips need comparing.
     QList<TimelineClip> ordered = m_project.clips;
-    std::sort(ordered.begin(), ordered.end(), [](const TimelineClip &a, const TimelineClip &b) {
+    std::stable_sort(ordered.begin(), ordered.end(), [](const TimelineClip &a, const TimelineClip &b) {
         return a.track == b.track ? a.timelineStartSec < b.timelineStartSec : a.track < b.track;
     });
 
@@ -423,17 +491,15 @@ QVariantList Backend::transitionPoints() const {
     for (int i = 1; i < ordered.size(); ++i) {
         const TimelineClip &first = ordered[i - 1];
         const TimelineClip &second = ordered[i];
-        if (first.track != second.track)
-            continue;
-        // Only a true junction: the outgoing clip ends where the incoming one starts.
-        if (std::abs(first.timelineEndSec() - second.timelineStartSec) > 0.02)
+        if (!first.joins(second))
             continue;
         out.append(QVariantMap{{"firstId", first.id},
                                {"secondId", second.id},
                                {"track", second.track},
                                {"timeSec", second.timelineStartSec},
                                {"kind", second.transitionIn},
-                               {"durationSec", second.transitionDurationSec}});
+                               {"spacingSec", std::min(first.durationSec, second.durationSec)},
+                               {"durationSec", std::min(second.transitionDurationSec, second.transitionLimit(&first))}});
     }
     return out;
 }
@@ -447,20 +513,16 @@ void Backend::setTransitionBetween(const QString &firstId, const QString &second
 
     const TimelineClip &first = m_project.clips[firstIdx];
     const TimelineClip &second = m_project.clips[secondIdx];
-    if (first.track != second.track || std::abs(first.timelineEndSec() - second.timelineStartSec) > 0.05)
+    if (m_project.previousVisual(second) != &first)
         return;
     if (m_project.laneLocked(second.track)) {
         setStatus("Lane is locked");
         return;
     }
 
-    static const QStringList kinds{"none", "fade", "dissolve", "wipeleft", "wiperight", "slideleft", "slideright"};
-    if (!kinds.contains(kind))
+    if (kind != "none" && !TimelineClip::validTransition(kind))
         return;
-
-    // A transition can never be longer than half of either clip, or it would eat the clip.
-    const double maxDur = std::max(0.1, std::min(first.durationSec, second.durationSec) * 0.5);
-    const double dur = std::clamp(durationSec, 0.1, maxDur);
+    const double dur = std::clamp(durationSec, 0.1, second.transitionLimit(&first));
 
     pushUndo();
     m_project.clips[secondIdx].transitionIn = kind;
@@ -591,38 +653,11 @@ void Backend::setProjectResolution(int width, int height) {
 }
 
 void Backend::importMedia(const QVariantList &pathsOrUrls) {
-    for (const auto &v : pathsOrUrls)
-        importSingleMedia(v.toString());
+    importMediaAt(pathsOrUrls, 0, -1.0);
 }
 
 void Backend::importSingleMedia(const QString &pathOrUrl) {
-    const QString path = normalizeLocalPath(pathOrUrl);
-    if (path.isEmpty())
-        return;
-    if (path.endsWith(".cutcap", Qt::CaseInsensitive)) {
-        openProject(path);
-        return;
-    }
-    if (path.endsWith(".srt", Qt::CaseInsensitive)) {
-        importSrtFile(path);
-        return;
-    }
-
-    // Already in the bin: append another clip for it instead of re-probing.
-    for (const auto &existing : m_project.assets) {
-        if (existing.path == QFileInfo(path).absoluteFilePath()) {
-            addAssetToTimeline(existing.id, existing.kind == "audio" ? 2 : 0, -1.0);
-            return;
-        }
-    }
-
-    importAssetAsync(path, [this](const QString &assetId) {
-        const int idx = m_project.findAssetIndex(assetId);
-        if (idx < 0)
-            return;
-        addAssetToTimeline(assetId, m_project.assets[idx].kind == "audio" ? 2 : 0, -1.0);
-        setStatus("Imported " + m_project.assets[idx].name);
-    });
+    importMedia({pathOrUrl});
 }
 
 void Backend::importAssetAsync(const QString &pathOrUrl, const std::function<void(const QString &)> &onReady) {
@@ -630,13 +665,6 @@ void Backend::importAssetAsync(const QString &pathOrUrl, const std::function<voi
     if (path.isEmpty()) {
         onReady({});
         return;
-    }
-    const QString absolute = QFileInfo(path).absoluteFilePath();
-    for (const auto &existing : m_project.assets) {
-        if (existing.path == absolute) {
-            onReady(existing.id);
-            return;
-        }
     }
     if (!QFileInfo::exists(path)) {
         fail("File not found: " + path);
@@ -684,7 +712,13 @@ void Backend::startPreviewJob(const MediaAsset &asset) {
     ++m_importing;
     emit importStateChanged();
     const int assetGeneration = m_jobGeneration;
-    auto future = QtConcurrent::run([asset]() {
+    // Bound FFmpeg fan-out even when reopening a bin with hundreds of items.
+    static const auto previews = [] {
+        auto pool = std::make_unique<QThreadPool>();
+        pool->setMaxThreadCount(3);
+        return pool;
+    }();
+    auto future = QtConcurrent::run(previews.get(), [asset]() {
         MediaAsset prepared = asset;
         MediaEngine::preparePreviews(prepared);
         return prepared;
@@ -710,62 +744,101 @@ void Backend::startPreviewJob(const MediaAsset &asset) {
     watcher->setFuture(future);
 }
 
-// Files dropped onto a lane: place each on the requested track at the drop time, packing them one
-// after another. Imports run one at a time so each file is packed after the real duration of the
-// previous one, and the GUI thread never waits on ffprobe.
+// Probe in selection order, including files already in the bin. Publish the entire
+// sequence as one timeline edit so a long drop doesn't rebuild the view for every cut.
 struct Backend::ImportChain {
-    Backend *backend = nullptr;
     QStringList queue;
-    double cursor = 0.0;
+    QStringList ready;
+    double start = -1;
     int track = 0;
     int generation = 0;
 };
 
 void Backend::importMediaAt(const QVariantList &pathsOrUrls, int track, double atSec) {
     auto chain = std::make_shared<ImportChain>();
-    chain->backend = this;
     chain->generation = m_jobGeneration;
-    chain->track = track;
-    chain->cursor = std::max(0.0, atSec);
+    chain->track = track == 1 ? 1 : 0;
+    chain->start = atSec;
     for (const auto &v : pathsOrUrls)
         chain->queue.append(v.toString());
     processImportChain(chain);
 }
 
 void Backend::processImportChain(const std::shared_ptr<ImportChain> &chain) {
-    // The project this drop was made into is gone; the files still queued do not belong to the new one.
     if (chain->generation != m_jobGeneration)
         return;
     while (!chain->queue.isEmpty()) {
         const QString path = normalizeLocalPath(chain->queue.takeFirst());
         if (path.endsWith(".cutcap", Qt::CaseInsensitive)) {
-            openProject(path);
-            chain->generation = m_jobGeneration;
+            if (openProject(path)) {
+                chain->generation = m_jobGeneration;
+                chain->ready.clear();
+            }
             continue;
         }
         if (path.endsWith(".srt", Qt::CaseInsensitive)) {
             importSrtFile(path);
             continue;
         }
+        // Avoid recursive callbacks for arbitrarily long runs of cached files.
+        const auto absolute = QFileInfo(path).absoluteFilePath();
+        auto cached = std::find_if(m_project.assets.cbegin(), m_project.assets.cend(),
+                                   [&](const MediaAsset &a) { return a.path == absolute; });
+        if (cached != m_project.assets.cend()) {
+            chain->ready.append(cached->id);
+            continue;
+        }
         importAssetAsync(path, [this, chain](const QString &assetId) {
-            const int idx = m_project.findAssetIndex(assetId);
-            if (idx >= 0) {
-                const MediaAsset &asset = m_project.assets[idx];
-                const int lane = asset.kind == "audio" ? 2 : (chain->track == 2 ? 0 : std::clamp(chain->track, 0, 1));
-                addAssetToTimeline(assetId, lane, chain->cursor);
-                chain->cursor += asset.durationSec;
-                setStatus(QString("Placed %1 on %2").arg(asset.name, lane == 2 ? "A1" : (lane == 1 ? "V2" : "V1")));
-            }
+            if (!assetId.isEmpty())
+                chain->ready.append(assetId);
             processImportChain(chain);
         });
         return;
     }
+
+    // Snap only the first item on each lane. Later items abut the actual
+    // preceding end, even if a nearby playhead would normally attract them.
+    QHash<int, double> cursor;
+    int placed = 0;
+    int locked = 0;
+    for (const auto &id : chain->ready) {
+        const int idx = m_project.findAssetIndex(id);
+        if (idx < 0)
+            continue;
+        const auto &asset = m_project.assets.at(idx);
+        const int lane = asset.kind == "audio" ? 2 : chain->track;
+        if (m_project.laneLocked(lane)) {
+            ++locked;
+            continue;
+        }
+        if (!cursor.contains(lane))
+            cursor[lane] = chain->start < 0 ? m_project.nextTrackEndSec(lane) : snapTime(chain->start, lane);
+        if (placed == 0)
+            pushUndo();
+        placeAsset(asset, lane, cursor[lane]);
+        cursor[lane] = m_project.clips.constLast().timelineEndSec();
+        ++placed;
+    }
+    if (placed) {
+        emit timelineChanged();
+        emit selectionChanged();
+        emit previewChanged();
+        setStatus(placed == 1 ? "Imported " + m_project.clips.constLast().name : QString("Added %1 clips").arg(placed));
+    }
+    if (locked)
+        setStatus(QString("%1 kept in Media · target lane locked").arg(locked));
 }
 
 void Backend::removeAsset(const QString &assetId) {
     const int idx = m_project.findAssetIndex(assetId);
     if (idx < 0)
         return;
+    for (const auto &clip : std::as_const(m_project.clips)) {
+        if (clip.assetId == assetId && m_project.laneLocked(clip.track)) {
+            setStatus("Unlock the lane before removing this media");
+            return;
+        }
+    }
     pushUndo();
     const QString name = m_project.assets[idx].name;
     m_project.assets.removeAt(idx);
@@ -805,17 +878,29 @@ QString Backend::addAssetToTimeline(const QString &assetId, int track, double at
     const int idx = m_project.findAssetIndex(assetId);
     if (idx < 0)
         return {};
-    const MediaAsset &asset = m_project.assets[idx];
-
+    const MediaAsset &asset = m_project.assets.at(idx);
+    const int lane = asset.kind == "audio" ? 2 : std::clamp(track, 0, 1);
+    if (m_project.laneLocked(lane)) {
+        setStatus("Lane is locked");
+        return {};
+    }
     pushUndo();
+    const QString id = placeAsset(asset, lane, atSec < 0 ? m_project.nextTrackEndSec(lane) : snapTime(atSec, lane));
+    emit timelineChanged();
+    emit selectionChanged();
+    emit previewChanged();
+    return id;
+}
+
+QString Backend::placeAsset(const MediaAsset &asset, int track, double startSec) {
     TimelineClip clip;
     clip.id = nextId("clip");
     clip.assetId = asset.id;
     clip.sourcePath = asset.path;
     clip.name = asset.name;
     clip.kind = asset.kind;
-    clip.track = (asset.kind == "audio") ? 2 : std::clamp(track, 0, 1);
-    clip.timelineStartSec = (atSec >= 0.0) ? snapTime(atSec, clip.track) : m_project.nextTrackEndSec(clip.track);
+    clip.track = track;
+    clip.timelineStartSec = startSec;
     clip.sourceInSec = 0.0;
     clip.durationSec = asset.durationSec;
     clip.sourceDurationSec = asset.durationSec;
@@ -825,9 +910,6 @@ QString Backend::addAssetToTimeline(const QString &assetId, int track, double at
     m_selectedClipId = clip.id;
     m_selectionAnchorId = clip.id;
     m_selectedTextId.clear();
-    emit timelineChanged();
-    emit selectionChanged();
-    emit previewChanged();
     return clip.id;
 }
 
@@ -1032,8 +1114,12 @@ void Backend::moveClip(const QString &clipId, double newStartSec, int newTrack) 
     const int idx = m_project.findClipIndex(clipId);
     if (idx < 0 || m_project.laneLocked(m_project.clips[idx].track))
         return;
-    pushUndo();
     const int targetTrack = m_project.clips[idx].kind == "audio" ? 2 : std::clamp(newTrack, 0, 1);
+    if (m_project.laneLocked(targetTrack)) {
+        setStatus("Lane is locked");
+        return;
+    }
+    pushUndo();
     m_project.clips[idx].timelineStartSec = snapTime(newStartSec, targetTrack, m_project.clips[idx].id);
     if (m_project.clips[idx].kind != "audio")
         m_project.clips[idx].track = std::clamp(newTrack, 0, 1);
@@ -1048,8 +1134,10 @@ void Backend::trimClip(const QString &clipId, double newStartSec, double newDura
     pushUndo();
     auto &c = m_project.clips[idx];
     c.timelineStartSec = std::max(0.0, newStartSec);
-    c.sourceInSec = std::clamp(newSourceInSec, 0.0, std::max(0.0, c.sourceDurationSec - 0.1));
+    c.sourceInSec = c.kind == "image" ? 0 : std::clamp(newSourceInSec, 0.0, std::max(0.0, c.sourceDurationSec - 0.1 * c.speed));
     c.durationSec = std::max(0.2, newDurationSec);
+    if (c.kind != "image")
+        c.durationSec = std::min(c.durationSec, std::max(0.1, (c.sourceDurationSec - c.sourceInSec) / c.speed));
     emit timelineChanged();
     emit previewChanged();
 }
@@ -1082,18 +1170,7 @@ void Backend::splitAtPlayhead() {
     QStringList rightIds;
     std::sort(targets.begin(), targets.end(), [](int a, int b) { return a > b; });
     for (int targetIdx : targets) {
-        TimelineClip left = m_project.clips[targetIdx];
-        TimelineClip right = left;
-        const double splitOffset = m_playheadSec - left.timelineStartSec;
-
-        left.durationSec = splitOffset;
-        right.id = nextId("clip");
-        right.timelineStartSec = m_playheadSec;
-        right.sourceInSec = left.sourceInSec + splitOffset * left.speed;
-        right.durationSec = std::max(0.1, right.durationSec - splitOffset);
-        right.transitionIn = "none";
-
-        m_project.clips[targetIdx] = left;
+        const auto right = m_project.clips[targetIdx].splitOff(m_playheadSec, nextId("clip"));
         m_project.clips.insert(targetIdx + 1, right);
         rightIds.prepend(right.id);
     }
@@ -1205,6 +1282,13 @@ bool Backend::moveSelectedClips(double deltaSec, int deltaTrack) {
     else
         deltaTrack = std::clamp(deltaTrack, -minTrack, 1 - maxTrack);
 
+    for (int idx : indices) {
+        if (m_project.laneLocked(m_project.clips.at(idx).track + deltaTrack)) {
+            setStatus("Lane is locked");
+            return false;
+        }
+    }
+
     // A click that never moved must not cost an undo step.
     if (std::abs(deltaSec) < 1e-9 && deltaTrack == 0)
         return true;
@@ -1225,10 +1309,30 @@ void Backend::updateClipProperty(const QString &clipId, const QString &key, cons
     const int idx = m_project.findClipIndex(clipId);
     if (idx < 0 || m_project.laneLocked(m_project.clips[idx].track))
         return;
+    const auto &current = m_project.clips.at(idx);
+    if (key == "track") {
+        moveClip(clipId, current.timelineStartSec, value.toInt());
+        return;
+    }
+    if (key == "transitionIn" && value.toString() != "none" && !TimelineClip::validTransition(value.toString()))
+        return;
+    if (key == "photoDuration" && current.kind != "image")
+        return;
     pushUndo("clip:" + clipId + ":" + key);
     auto &c = m_project.clips[idx];
     if (key == "volume") c.volume = std::clamp(value.toDouble(), 0.0, 2.0);
     else if (key == "muted") c.muted = value.toBool();
+    else if (key == "fadeInSec") c.fadeInSec = c.fadeLength(value.toDouble());
+    else if (key == "fadeOutSec") c.fadeOutSec = c.fadeLength(value.toDouble());
+    else if (key == "photoDuration") {
+        const double end = c.timelineEndSec();
+        c.durationSec = std::clamp(value.toDouble(), 0.2, 600.0);
+        const double delta = c.timelineEndSec() - end;
+        for (auto &later : m_project.clips) {
+            if (later.track == c.track && later.timelineStartSec >= end - 1e-6)
+                later.timelineStartSec += delta;
+        }
+    }
     else if (key == "speed") {
         const double oldSpeed = c.speed;
         c.speed = std::clamp(value.toDouble(), 0.25, 4.0);
@@ -1240,7 +1344,7 @@ void Backend::updateClipProperty(const QString &clipId, const QString &key, cons
     else if (key == "blur") c.blur = std::clamp(value.toDouble(), 0.0, 20.0);
     else if (key == "vignette") c.vignette = value.toBool();
     else if (key == "transitionIn") c.transitionIn = value.toString();
-    else if (key == "transitionDurationSec") c.transitionDurationSec = std::clamp(value.toDouble(), 0.1, 3.0);
+    else if (key == "transitionDurationSec") c.transitionDurationSec = std::clamp(value.toDouble(), 0.1, c.transitionLimit(m_project.previousVisual(c)));
     else if (key == "audioDenoise") c.audioDenoise = value.toBool();
     else if (key == "audioVoiceClarity") c.audioVoiceClarity = value.toBool();
     else if (key == "audioNormalize") c.audioNormalize = value.toBool();
@@ -1249,7 +1353,6 @@ void Backend::updateClipProperty(const QString &clipId, const QString &key, cons
     else if (key == "chromaColor") c.chromaColor = sanitizedChromaColor(value.toString());
     else if (key == "chromaSimilarity") c.chromaSimilarity = std::clamp(value.toDouble(), 0.01, 0.6);
     else if (key == "chromaBlend") c.chromaBlend = std::clamp(value.toDouble(), 0.0, 0.5);
-    else if (key == "track") c.track = std::clamp(value.toInt(), 0, 2);
 
     emit timelineChanged();
     emit playheadChanged();
@@ -1502,8 +1605,8 @@ void Backend::generateLocalTts(const QString &text) {
         importAssetAsync(outPath, [this, startSec](const QString &assetId) {
             if (assetId.isEmpty())
                 return; // the import already reported the reason; no clip is moved and no success status is set
-            addAssetToTimeline(assetId, 2, startSec);
-            setStatus("Generated local TTS voiceover");
+            if (!addAssetToTimeline(assetId, 2, startSec).isEmpty())
+                setStatus("Generated local TTS voiceover");
         });
     });
     watcher->setFuture(future);
@@ -1669,6 +1772,13 @@ void Backend::startExport(const QString &outputPathOrUrl, const QString &preset,
         opts.height = m_project.height;
     }
 
+    QString stageError;
+    m_exportStage = MediaEngine::stageExport(m_project, outPath, &stageError);
+    if (!m_exportStage) {
+        fail(stageError);
+        emit exportFinished(false, stageError);
+        return;
+    }
     m_exportTempAss.clear();
     if (!m_project.texts.isEmpty()) {
         const QString ass = MediaEngine::cacheDir() + QString("/subs_%1.ass").arg(QDateTime::currentMSecsSinceEpoch());
@@ -1679,10 +1789,10 @@ void Backend::startExport(const QString &outputPathOrUrl, const QString &preset,
     m_exportCancelled = false;
     m_exportOutputPath = outPath;
     m_exportProgress = 0.0;
-    const QStringList args = MediaEngine::buildExportArgs(m_project, outPath, opts, m_exportTempAss);
+    const QStringList args = MediaEngine::buildExportArgs(m_project, m_exportStage->fileName(), opts, m_exportTempAss);
+    setStatus("Exporting " + QFileInfo(outPath).fileName() + "...");
     m_exportProcess.start("ffmpeg", args);
     emit exportStateChanged();
-    setStatus("Exporting " + QFileInfo(outPath).fileName() + "...");
 }
 
 void Backend::cancelExport() {
@@ -1788,9 +1898,11 @@ void Backend::laneReachedEnd(const QString &lane) {
 
 QString Backend::formatTimecode(double sec) const {
     sec = std::max(0.0, sec);
-    const int mins = int(sec) / 60;
-    const int secs = int(sec) % 60;
-    const int frames = int(std::round((sec - std::floor(sec)) * 30.0)) % 30;
+    const int fps = std::max(1, qRound(m_project.fps));
+    const qint64 ticks = qRound64(sec * fps);
+    const qint64 mins = ticks / fps / 60;
+    const int secs = ticks / fps % 60;
+    const int frames = ticks % fps;
     return QString("%1:%2.%3")
         .arg(mins, 2, 10, QChar('0'))
         .arg(secs, 2, 10, QChar('0'))

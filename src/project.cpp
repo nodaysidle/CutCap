@@ -132,6 +132,71 @@ Keyframe TimelineClip::evaluateAt(double localTimeSec) const {
     return sorted.last();
 }
 
+// The two outside edges keep their fades. A fresh cut is instantaneous.
+TimelineClip TimelineClip::splitOff(double atSec, const QString &newId) {
+    TimelineClip right = *this;
+    durationSec = atSec - timelineStartSec;
+    right.id = newId;
+    right.timelineStartSec = atSec;
+    right.sourceInSec = kind == "image" ? 0 : sourceInSec + durationSec * speed;
+    right.durationSec -= durationSec;
+    right.transitionIn = "none";
+    fadeOutSec = 0;
+    right.fadeInSec = 0;
+    if (!keyframes.isEmpty()) {
+        Keyframe boundary = evaluateAt(durationSec);
+        right.keyframes.clear();
+        boundary.timeSec = 0;
+        right.keyframes.append(boundary);
+        for (auto k : std::as_const(keyframes)) {
+            if (k.timeSec > durationSec) {
+                k.timeSec -= durationSec;
+                right.keyframes.append(k);
+            }
+        }
+        keyframes.removeIf([this](const Keyframe &k) { return k.timeSec >= durationSec; });
+        boundary.timeSec = durationSec;
+        keyframes.append(boundary);
+    }
+    return right;
+}
+
+bool TimelineClip::validTransition(const QString &kind) {
+    return kind == "fade" || kind == "dissolve" || kind == "wipeleft" || kind == "wiperight" ||
+           kind == "slideleft" || kind == "slideright";
+}
+
+bool TimelineClip::joins(const TimelineClip &next) const {
+    return track < 2 && track == next.track && kind != "audio" && next.kind != "audio" &&
+           timelineStartSec < next.timelineStartSec && std::abs(timelineEndSec() - next.timelineStartSec) <= 0.02;
+}
+
+const TimelineClip *Project::previousVisual(const TimelineClip &clip) const {
+    const TimelineClip *previous = nullptr;
+    for (const auto &other : clips) {
+        if (other.track == clip.track && other.kind != "audio" && other.timelineStartSec < clip.timelineStartSec &&
+            (!previous || previous->timelineStartSec <= other.timelineStartSec))
+            previous = &other;
+    }
+    return previous && previous->joins(clip) ? previous : nullptr;
+}
+
+double TimelineClip::transitionLimit(const TimelineClip *previous) const {
+    return std::clamp(std::min(durationSec, previous ? previous->durationSec : durationSec) / 2, 0.1, 3.0);
+}
+
+double TimelineClip::transitionLength(const TimelineClip *previous) const {
+    return validTransition(transitionIn) ? std::clamp(transitionDurationSec, 0.1, transitionLimit(previous)) : 0;
+}
+
+double TimelineClip::tailAvailable() const {
+    return std::max(0.0, (sourceDurationSec - sourceInSec) / speed - durationSec);
+}
+
+double TimelineClip::fadeLength(double requested) const {
+    return std::clamp(requested, 0.0, std::min(10.0, durationSec / 2));
+}
+
 QJsonObject TimelineClip::toJson() const {
     QJsonArray kfs;
     for (const auto &k : keyframes)
@@ -150,6 +215,8 @@ QJsonObject TimelineClip::toJson() const {
         {"speed", speed},
         {"volume", volume},
         {"muted", muted},
+        {"fadeInSec", fadeLength(fadeInSec)},
+        {"fadeOutSec", fadeLength(fadeOutSec)},
         {"brightness", brightness},
         {"contrast", contrast},
         {"saturation", saturation},
@@ -185,12 +252,16 @@ TimelineClip TimelineClip::fromJson(const QJsonObject &obj) {
     c.speed = std::clamp(obj.value("speed").toDouble(1.0), 0.25, 4.0);
     c.volume = std::clamp(obj.value("volume").toDouble(1.0), 0.0, 2.0);
     c.muted = obj.value("muted").toBool(false);
+    c.fadeInSec = c.fadeLength(obj.value("fadeInSec").toDouble());
+    c.fadeOutSec = c.fadeLength(obj.value("fadeOutSec").toDouble());
     c.brightness = std::clamp(obj.value("brightness").toDouble(0.0), -0.5, 0.5);
     c.contrast = std::clamp(obj.value("contrast").toDouble(1.0), 0.5, 2.0);
     c.saturation = std::clamp(obj.value("saturation").toDouble(1.0), 0.0, 2.0);
     c.blur = std::clamp(obj.value("blur").toDouble(0.0), 0.0, 20.0);
     c.vignette = obj.value("vignette").toBool(false);
     c.transitionIn = obj.value("transitionIn").toString("none");
+    if (!validTransition(c.transitionIn))
+        c.transitionIn = "none";
     c.transitionDurationSec = std::clamp(obj.value("transitionDurationSec").toDouble(0.5), 0.1, 3.0);
     c.audioDenoise = obj.value("audioDenoise").toBool(false);
     c.audioVoiceClarity = obj.value("audioVoiceClarity").toBool(false);

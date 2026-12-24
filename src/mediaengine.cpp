@@ -369,10 +369,6 @@ static QString buildAtempoChain(double speed) {
     return filters.join(',');
 }
 
-static bool isXfadeTransition(const QString &t) {
-    return t == "fade" || t == "dissolve" || t == "wipeleft" || t == "wiperight" || t == "slideleft" || t == "slideright";
-}
-
 // FFmpeg expression for one keyframed property at time `t` (clip-local seconds), using the same
 // smoothstep interpolation as TimelineClip::evaluateAt so export matches the preview.
 static QString keyframeExpr(QList<Keyframe> kfs, double Keyframe::*field, const QString &t) {
@@ -439,6 +435,44 @@ static QStringList transformFilters(const QList<Keyframe> &kfs, int w, int h, do
             QString("crop=%1:%2:%3:%3").arg(w).arg(h).arg(margin)};
 }
 
+std::unique_ptr<QTemporaryFile> MediaEngine::stageExport(const Project &project, const QString &path, QString *error) {
+    const QFileInfo target(path);
+    if (target.exists()) {
+        for (const auto &asset : project.assets) {
+            if (target == QFileInfo(asset.path)) {
+                *error = "Choose a different file. This one is in the media bin.";
+                return {};
+            }
+        }
+        for (const auto &clip : project.clips) {
+            if (target == QFileInfo(clip.sourcePath) || target == QFileInfo(clip.processedPath)) {
+                *error = "Choose a different file. This one is on the timeline.";
+                return {};
+            }
+        }
+    }
+    auto stage = std::make_unique<QTemporaryFile>(target.dir().filePath(".cutcap-XXXXXX." + target.suffix()));
+    if (!stage->open() || stage->fileName().isEmpty()) {
+        *error = stage->errorString();
+        return {};
+    }
+    stage->close();
+    return stage;
+}
+
+bool MediaEngine::commitExport(QTemporaryFile &stage, const QString &path, QString *error) {
+    if (QFileInfo(stage.fileName()).size() <= 0) {
+        *error = "The encoder produced an empty file.";
+        return false;
+    }
+    if (!stage.renameOverwrite(path)) {
+        *error = stage.errorString();
+        return false;
+    }
+    stage.setAutoRemove(false);
+    return true;
+}
+
 QStringList MediaEngine::buildExportArgs(const Project &project, const QString &outputPath,
                                          const ExportOptions &opts, const QString &assPath) {
     const int outW = opts.width > 0 ? opts.width : project.width;
@@ -446,7 +480,9 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
     const double fps = project.fps > 0.0 ? project.fps : 30.0;
     const double totalDur = std::max(0.5, project.totalDurationSec());
 
-    QStringList args{"-y"};
+    // A project may open many sources at once. Bound per-input decoder and
+    // filter workers instead of allocating a core-sized pool for each clip.
+    QStringList args{"-y", "-filter_complex_threads", "4"};
 
     // Collect clips sorted by track then timelineStartSec
     QList<TimelineClip> mainVideoClips;
@@ -466,55 +502,45 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
     auto byStart = [](const TimelineClip &a, const TimelineClip &b) {
         return a.timelineStartSec < b.timelineStartSec;
     };
-    std::sort(mainVideoClips.begin(), mainVideoClips.end(), byStart);
-    std::sort(overlayClips.begin(), overlayClips.end(), byStart);
+    std::stable_sort(mainVideoClips.begin(), mainVideoClips.end(), byStart);
+    std::stable_sort(overlayClips.begin(), overlayClips.end(), byStart);
     std::sort(audioClips.begin(), audioClips.end(), byStart);
 
     struct ClipPlan {
         TimelineClip clip;
         int inputIdx = -1;
         bool isImage = false;
-        bool isMain = false;
-        int chain = -1;            // V1 clips joined by xfade transitions share a chain
+        int chain = -1;            // Visual clips joined by xfade transitions share a chain
         double xfadeInSec = 0.0;   // > 0: crossfade in from the previous chain member
         double padSec = 0.0;       // tail extension the next member crosses over
         double sourceExtSec = 0.0; // part of padSec backed by real source frames/audio (rest is a held frame)
     };
 
-    // V1 transitions keep every clip at its timeline position: the outgoing clip is extended past
+    // Visual transitions keep every clip at its timeline position: the outgoing clip is extended past
     // its end by the transition length (real source if available, else its last frame held), so
     // audio, overlays and captions stay in sync and the total length is unchanged.
     QList<ClipPlan> plans;
     int chainCount = 0;
-    for (const auto &c : mainVideoClips) {
+    // Finish all V1 chains before compositing V2 over them.
+    mainVideoClips.append(overlayClips);
+    for (const auto &c : std::as_const(mainVideoClips)) {
         ClipPlan p;
         p.clip = c;
-        p.isMain = true;
         p.isImage = (c.kind == "image");
         if (!plans.isEmpty()) {
             ClipPlan &prev = plans.last();
             const double overlap = prev.clip.timelineEndSec() - c.timelineStartSec;
-            const double d = std::min({c.transitionDurationSec, c.durationSec, prev.clip.durationSec});
-            if (isXfadeTransition(c.transitionIn) && overlap > -0.05 && d > 0.05 &&
-                c.timelineStartSec > prev.clip.timelineStartSec + 1e-3) {
+            const double d = c.transitionLength(&prev.clip);
+            if (prev.clip.joins(c) && d > 0) {
                 p.xfadeInSec = d;
                 p.chain = prev.chain;
                 prev.padSec = std::max(0.0, d - overlap);
-                const double available =
-                    prev.isImage ? prev.padSec
-                                 : std::max(0.0, (prev.clip.sourceDurationSec - prev.clip.sourceInSec) / prev.clip.speed -
-                                                     prev.clip.durationSec);
+                const double available = prev.isImage ? prev.padSec : prev.clip.tailAvailable();
                 prev.sourceExtSec = std::min(prev.padSec, available);
             }
         }
         if (p.chain < 0)
             p.chain = chainCount++;
-        plans.append(p);
-    }
-    for (const auto &c : overlayClips) {
-        ClipPlan p;
-        p.clip = c;
-        p.isImage = (c.kind == "image");
         plans.append(p);
     }
     for (const auto &c : audioClips) {
@@ -534,8 +560,9 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
                                  ? c.processedPath
                                  : c.sourcePath;
         const double lengthSec = c.durationSec + p.sourceExtSec;
+        args << "-threads" << "2";
         if (p.isImage) {
-            args << "-loop" << "1" << "-t" << QString::number(lengthSec, 'f', 3) << "-i" << path;
+            args << "-loop" << "1" << "-framerate" << QString::number(fps) << "-t" << QString::number(lengthSec, 'f', 3) << "-i" << path;
         } else {
             args << "-ss" << QString::number(c.sourceInSec, 'f', 3)
                  << "-t" << QString::number(lengthSec * c.speed, 'f', 3)
@@ -587,7 +614,7 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
         if (fadeFromBlack && c.transitionDurationSec > 0.05) {
             vf << QString("fade=t=in:st=%1:d=%2:alpha=1")
                       .arg(ptsOffsetSec, 0, 'f', 3)
-                      .arg(std::min(c.transitionDurationSec, c.durationSec * 0.5), 0, 'f', 3);
+                      .arg(c.transitionLength(nullptr), 0, 'f', 3);
         }
         vf << QString("pad=%1:%2:(ow-iw)/2:(oh-ih)/2:color=black@0").arg(outW).arg(outH);
 
@@ -613,13 +640,13 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
         currentVideo = nextOut;
     };
 
-    // V1: each chain is built at local time 0, crossfaded member by member, then shifted to its start.
+    // Each chain is built at local time 0, crossfaded member by member, then shifted to its start.
     for (int chain = 0; chain < chainCount; ++chain) {
         QString accumulated;
         double chainStart = 0.0;
         double chainEnd = 0.0;
         for (const auto &p : plans) {
-            if (!p.isMain || p.chain != chain)
+            if (p.chain != chain)
                 continue;
             const QString tag = QString("[m%1]").arg(p.inputIdx);
             const bool fadeFromBlack = p.xfadeInSec <= 0.0 && p.clip.transitionIn != "none";
@@ -641,17 +668,6 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
         const QString shifted = QString("[c%1]").arg(chain);
         filterParts << QString("%1setpts=PTS+%2/TB%3").arg(accumulated).arg(chainStart, 0, 'f', 3).arg(shifted);
         overlayOntoCanvas(shifted, "x=0:y=0", chainStart, chainEnd);
-    }
-
-    // V2: overlays placed at their keyframed position on top of V1.
-    for (const auto &p : plans) {
-        if (p.isMain || p.clip.kind == "audio" || p.clip.track == 2)
-            continue;
-        const QString vTag = QString("[v%1]").arg(p.inputIdx);
-        filterParts << QString("[%1:v]%2%3")
-                           .arg(p.inputIdx)
-                           .arg(buildVideoFiltersForClip(p, p.clip.timelineStartSec, p.clip.transitionIn != "none"), vTag);
-        overlayOntoCanvas(vTag, "x=0:y=0", p.clip.timelineStartSec, p.clip.timelineEndSec());
     }
 
     if (!assPath.isEmpty()) {
@@ -692,10 +708,14 @@ QStringList MediaEngine::buildExportArgs(const Project &project, const QString &
             af << "acompressor=threshold=-18dB:ratio=3:attack=5:release=50";
         if (c.audioNormalize)
             af << "loudnorm=I=-14:TP=-1.5:LRA=11";
-        // Crossfade with the neighbouring V1 clip: the outgoing tail fades out while the next clip fades in.
+        if (const double fade = c.fadeLength(c.fadeInSec); fade > 0)
+            af << QString("afade=t=in:st=0:d=%1").arg(fade, 0, 'f', 3);
+        if (const double fade = c.fadeLength(c.fadeOutSec); fade > 0)
+            af << QString("afade=t=out:st=%1:d=%2").arg(c.durationSec - fade, 0, 'f', 3).arg(fade, 0, 'f', 3);
+        // Crossfade with the neighbouring clip: the outgoing tail fades out while the next clip fades in.
         if (p.xfadeInSec > 0.0)
             af << QString("afade=t=in:st=0:d=%1").arg(p.xfadeInSec, 0, 'f', 3);
-        if (p.sourceExtSec > 0.01)
+        if (p.sourceExtSec > 0.01 && c.fadeOutSec <= 0)
             af << QString("afade=t=out:st=%1:d=%2").arg(c.durationSec, 0, 'f', 3).arg(p.sourceExtSec, 0, 'f', 3);
         const int delayMs = std::max(0, int(std::round(c.timelineStartSec * 1000.0)));
         if (delayMs > 0)

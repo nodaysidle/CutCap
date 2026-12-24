@@ -113,7 +113,8 @@ QString Design::alpha(const QString &hex, double a) const {
     QColor c(hex);
     if (!c.isValid())
         return hex;
-    return QString("%1%2").arg(c.name(), QString("%1").arg(int(std::lround(std::clamp(a, 0.0, 1.0) * 255.0)), 2, 16, QChar('0')));
+    c.setAlphaF(std::clamp(a, 0.0, 1.0));
+    return c.name(QColor::HexArgb);
 }
 
 QString Design::mix(const QString &a, const QString &b, double t) const {

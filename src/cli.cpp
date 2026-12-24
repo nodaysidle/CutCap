@@ -134,7 +134,8 @@ int Cli::run(const QStringList &args) {
         if (!err.isEmpty())
             return failCli(err, json);
         MediaEngine::preparePreviews(asset);
-        p.assets.append(asset);
+        if (p.findAssetIndex(asset.id) < 0)
+            p.assets.append(asset);
 
         TimelineClip c;
         c.id = QString("clip_%1").arg(QDateTime::currentMSecsSinceEpoch() % 1000000);
@@ -143,6 +144,8 @@ int Cli::run(const QStringList &args) {
         c.name = asset.name;
         c.kind = asset.kind;
         c.track = argValue(args, "--track", asset.kind == "audio" ? "2" : "0").toInt();
+        if (p.laneLocked(c.track))
+            return failCli("Lane is locked", json);
         if (c.kind == "image" && c.track == 2)
             return failCli("An image cannot go on the audio track (2); use --track 0 or 1.", json);
         const double startArg = argValue(args, "--start", "-1").toDouble();
@@ -171,15 +174,11 @@ int Cli::run(const QStringList &args) {
             return failCli("Clip not found: " + args[3], json);
         const double atSec = args[4].toDouble();
         TimelineClip left = p.clips[idx];
-        if (atSec <= left.timelineStartSec + 0.05 || atSec >= left.timelineEndSec() - 0.05)
+        if (p.laneLocked(left.track))
+            return failCli("Lane is locked", json);
+        if (atSec <= left.timelineStartSec + 0.1 || atSec >= left.timelineEndSec() - 0.1)
             return failCli("Split time must be inside clip bounds", json);
-        TimelineClip right = left;
-        const double offset = atSec - left.timelineStartSec;
-        left.durationSec = offset;
-        right.id = QString("clip_%1").arg(QDateTime::currentMSecsSinceEpoch() % 1000000);
-        right.timelineStartSec = atSec;
-        right.sourceInSec = left.sourceInSec + offset * left.speed;
-        right.durationSec = std::max(0.1, right.durationSec - offset);
+        const auto right = left.splitOff(atSec, QString("clip_%1").arg(QDateTime::currentMSecsSinceEpoch() % 1000000));
         p.clips[idx] = left;
         p.clips.insert(idx + 1, right);
         if (!p.saveToFile(args[2], &err))
@@ -247,12 +246,19 @@ int Cli::run(const QStringList &args) {
         if (!p.texts.isEmpty() && tmp.isValid())
             assPath = MediaEngine::generateAssSubtitles(p, tmp.path() + "/subs.ass", p.width, p.height);
 
-        const QStringList ffArgs = MediaEngine::buildExportArgs(p, args[3], opts, assPath);
+        if (QFileInfo(args[2]) == QFileInfo(args[3]))
+            return failCli("Choose an output file distinct from the project.", json);
+        auto stage = MediaEngine::stageExport(p, args[3], &err);
+        if (!stage)
+            return failCli(err, json);
+        const QStringList ffArgs = MediaEngine::buildExportArgs(p, stage->fileName(), opts, assPath);
         QProcess proc;
         proc.start("ffmpeg", ffArgs);
         if (!proc.waitForFinished(-1) || proc.exitCode() != 0)
             return failCli(QString::fromUtf8(proc.readAllStandardError()).right(500), json);
 
+        if (!MediaEngine::commitExport(*stage, args[3], &err))
+            return failCli(err, json);
         if (json)
             printJson({{"ok", true}, {"output", args[3]}});
         else

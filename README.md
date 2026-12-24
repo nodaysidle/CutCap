@@ -14,13 +14,18 @@
   </p>
 </div>
 
+![CutCap editing a photo sequence with transitions and captions under Omarchy’s Tokyo Night theme](docs/cutcap.png)
+
 ## Try it
 
-- Import a clip (or drop files in) and drag it onto the V1 timeline lane.
-- Trim it, split it at the playhead with `S`, grade it in the inspector.
-- Auto-generate captions with local whisper, or add a voiceover with local TTS — then export with `Ctrl+E`.
+1. Press `Ctrl+O` and choose videos, photos and music together. CutCap appends pictures to V1 and sound files to A1. Drag from Media to V2 to add an overlay.
+2. Drag clip edges to trim, press `S` to split, or change **Photo duration** in the inspector. Use `Shift+Z` to fit the edit to the window.
+3. Click **+** where two shots meet. Choose a transition, set its length in the inspector and scrub through the cut.
+4. Select a song for **Fade in**, **Fade out** and **Trim audio to picture**. Add captions or a voiceover, then press `Ctrl+E` to export.
 
 ## Install
+
+Download the [latest Arch package](https://github.com/nodaysidle/CutCap/releases/latest) for x86-64 or build from source.
 
 Arch Linux / Omarchy. Requires Qt 6.12+, qmake6, ffmpeg, and a C++17 compiler.
 
@@ -52,7 +57,7 @@ Import media (or drop files / a .cutcap project)
   -> export with presets and codecs (h264 / h265 / av1)
 ```
 
-Preview and export use the same filtergraph, so what you see is what you get. The app follows your live Omarchy theme and Hyprland rounding with no restart.
+Qt Multimedia and GPU shaders power the viewer. FFmpeg renders the final video locally. CutCap follows your Omarchy theme and Hyprland rounding without a restart.
 
 ## Privacy
 
@@ -67,15 +72,20 @@ Preview and export use the same filtergraph, so what you see is what you get. Th
 ## Known limits
 
 - Arch Linux / Omarchy only; other distributions are untested.
-- No releases published yet — install from source with `./bin/build` and `./bin/install`.
-- Captions and voiceover need local whisper / piper / espeak tools installed; check with `cutcap capabilities`.
-- No demo GIF or screenshot in the repo yet — one is on the way.
+- One main picture track, one overlay track, a title and caption track and one audio track. Overlapping audio clips mix together.
+- Audio cleanup runs on export. Automatic captions require a local transcription engine, and synthesized speech requires Piper or eSpeak. Manual captions and microphone recording work without those tools.
+- Project files reference the original media by absolute path. Keep the files in place when reopening a project.
 
 ## Documentation
 
+- [Release notes for 0.2.0](docs/v0.2.0.md)
 - [DESIGN.md](DESIGN.md) — the design system: tokens, type scale, spacing, accent budget, enforced by tests
 - [HANDOFF.md](HANDOFF.md) — audit history, what was fixed, open work
 - [plans/](plans/) — the 15 implementation plans from the last audit round
+
+## Screenshot credits
+
+NASA photographs via Wikimedia Commons include [The Blue Marble](https://commons.wikimedia.org/wiki/File:The_Earth_seen_from_Apollo_17.jpg), [Earthrise](https://commons.wikimedia.org/wiki/File:NASA-Apollo8-Dec24-Earthrise.jpg) and [Apollo 11 at Tranquility Base](https://commons.wikimedia.org/wiki/File:Aldrin_Apollo_11_original.jpg).
 
 ## License
 

@@ -121,7 +121,7 @@ ApplicationWindow {
         title: "Import Media or Project"
         fileMode: FileDialog.OpenFiles
         nameFilters: [
-            "Media & Projects (*.mp4 *.mkv *.mov *.webm *.avi *.mp3 *.wav *.ogg *.flac *.png *.jpg *.jpeg *.webp *.srt *.cutcap)",
+            "Media & Projects (*.mp4 *.mkv *.mov *.webm *.avi *.mp3 *.m4a *.aac *.wav *.ogg *.opus *.flac *.png *.jpg *.jpeg *.webp *.bmp *.srt *.cutcap)",
             "All files (*)"
         ]
         onAccepted: {
@@ -183,6 +183,11 @@ ApplicationWindow {
     }
 
     // Keyboard shortcuts
+    Shortcut {
+        sequence: "Shift+Z"
+        enabled: win.keysFree
+        onActivated: timelinePanel.fitTimeline()
+    }
     Shortcut {
         sequence: "Ctrl+A"
         enabled: win.keysFree
@@ -588,7 +593,7 @@ ApplicationWindow {
                 Text {
                     objectName: "dirtyBadge"
                     visible: Backend.dirty
-                    text: "UNSAVED"
+                    text: win.width >= 720 ? "UNSAVED" : "•"
                     color: Design.textSecondary
                     font.family: Design.fontMono
                     font.pixelSize: Design.tMicro
@@ -597,7 +602,7 @@ ApplicationWindow {
 
                 Text {
                     objectName: "importingBadge"
-                    visible: Backend.importing > 0
+                    visible: Backend.importing > 0 && win.width >= 820
                     text: "PREPARING"
                     color: Design.textSecondary
                     font.family: Design.fontMono
@@ -738,7 +743,7 @@ ApplicationWindow {
                 id: timelinePanel
                 objectName: "timelinePanel"
                 // Starts at about a third of the window so a short tile still shows the picture.
-                SplitView.preferredHeight: Math.max(180, Math.min(278, Math.round(win.height * 0.36)))
+                SplitView.preferredHeight: Math.max(180, Math.min(300, Math.round(win.height * 0.36)))
                 SplitView.minimumHeight: 180
             }
         }

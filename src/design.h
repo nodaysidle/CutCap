@@ -158,7 +158,7 @@ public:
     QString laneText() const;
     QString laneAudio() const;
 
-    // #RRGGBBAA helper for scrims and tints, so QML never hardcodes rgba() literals.
+    // #AARRGGBB helper for scrims and tints, so QML never hardcodes rgba() literals.
     Q_INVOKABLE QString alpha(const QString &hex, double alpha) const;
     Q_INVOKABLE QString mix(const QString &a, const QString &b, double t) const;
 

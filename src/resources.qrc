@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file>qml/Main.qml</file>
+        <file>qml/Transitions.js</file>
         <file>qml/ActionButton.qml</file>
         <file>qml/MediaBinPanel.qml</file>
         <file>qml/PreviewPanel.qml</file>
@@ -12,5 +13,6 @@
         <!-- Baked from shaders/look.vert and shaders/look.frag; see the comment in those files. -->
         <file>shaders/look.vert.qsb</file>
         <file>shaders/look.frag.qsb</file>
+        <file>shaders/transition.frag.qsb</file>
     </qresource>
 </RCC>
